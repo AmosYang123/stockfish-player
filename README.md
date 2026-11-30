@@ -3,11 +3,10 @@
 Play against Stockfish in your terminal, display engine analysis over a Chess.com or Lichess board in Chrome, or export games with move-by-move clock data. Stockfish runs locally.
 
 - [Install](#install)
-- [Connect Chrome](#connect-chrome)
-- [Command reference](#command-reference)
+- [Browser play with a regular account](#browser-play-with-a-regular-account)
+- [Other commands](#other-commands)
 - [Overlay controls](#overlay-controls)
 - [Repeat and recover a session](#repeat-and-recover-a-session)
-- [Lichess BOT account](#lichess-bot-account)
 - [Export games](#export-games)
 - [Troubleshooting](#troubleshooting)
 
@@ -75,42 +74,85 @@ chmod +x engine/stockfish/stockfish
 
 When the test opens a local board, enter `e4`. Stockfish should reply as Black. Type `quit` to exit. The rest of this guide uses `./play`. On Windows use `.\play.cmd` with the same arguments.
 
-## Connect Chrome
+## Browser play with a regular account
 
-1. Open Google Chrome 144 or newer. Go to `chrome://inspect/#remote-debugging` and enable remote debugging.
-2. Open a standard chess board in the same Chrome instance, such as a Chess.com computer game or a Lichess analysis board.
-3. Run `./play overlay` and click **Allow** if prompted in Chrome.
-4. Return to the chess tab. The analysis panel, arrows, and evaluation bar confirm the connection. Press **Ctrl+C** in the terminal to end the session. Chrome stays open.
+These commands connect to the standard Chess.com or Lichess game already open in Chrome. They also work when you join a game in progress. Start in the project folder whenever you open a new terminal.
 
-For hands-free browser commands, leave one active game tab open and keep the board on the latest move to allow midgame position recovery. `once`, `repeat`, and `perfect` accept `--site chesscom` or `--site lichess` to select between sites. Use `--private GAME_URL --color white` or `--color black` to pin a specific game and side.
+```sh
+cd /path/to/stockfish-player
+```
 
-## Command reference
+On Windows PowerShell, run `cd "C:\path\to\stockfish-player"` and replace `./play` with `.\play.cmd` in the examples below.
 
-| Goal | Example |
-| --- | --- |
-| Play against Stockfish in the terminal | `./play local --side black` |
-| Watch Stockfish play both sides | `./play demo --pgn games.pgn` |
-| Enter moves yourself against a computer bot | `./play assist --side white` |
-| Play an open browser game at full strength | `./play` or `./play browser` |
-| Play one game at a target rating | `./play once 1600` |
-| Use the detected account rating | `./play once` or `./play --human` |
-| Play successive games | `./play repeat 1600 --games 10` |
-| Resume a saved browser session | `./play continue --site lichess` |
-| Let Stockfish manage the game clock | `./play perfect --seconds 3` |
-| Connect to a specific browser game | `./play --private GAME_URL --color black` |
-| Start the analysis overlay | `./play overlay --elo 1600` |
-| Play with a Lichess BOT account | `./play once 1600 --lichess` |
-| Export recent games | `./play extract chesscom USERNAME 20` |
+1. Open Chrome 144 or newer. Visit `chrome://inspect/#remote-debugging` and enable remote debugging.
+2. Open your game in that Chrome instance. Leave one active game tab open and keep the board on the latest move.
+3. Run one of the commands below. Click **Allow** if Chrome asks for permission. Press **Enter** in the terminal when `once` or `repeat` asks you to confirm.
+4. Press **Ctrl+C** to stop the command. Chrome stays open.
 
-Run `./play --help` or add `--help` to a command to list its options.
+Stockfish Player detects which site the game is on and which side you are playing. When joining midgame, it rebuilds the position from the move history and checks it against the visible board. Use `--site chesscom` or `--site lichess` only when you want to limit tab selection to that site. If several eligible games remain open, leave just the one you intend to use.
 
-- **Local play** accepts SAN such as `Nf3` or coordinates such as `g1f3`. Type `undo`, `claim`, or `quit`. `--side` chooses Stockfish’s color. Use `--fen` for a starting position, `--syzygy` for installed tablebases, and `--pgn` to append completed games. Default search time is 30 seconds per move.
-- **Assist** prints a move for you to play manually. Press Enter after playing it, then type the reply. Use `undo` to correct input or `quit` to exit. Default search time is five seconds.
-- **Demo** uses full-strength Stockfish for the chosen side and a low-strength engine for the other. The full-strength side defaults to 0.15 seconds per move.
-- **Browser play** defaults to one second of full-strength search per move. `--seconds` changes the search duration. In `perfect` mode it sets a ceiling on clock-managed search. `once` and `repeat` ask for confirmation. Omitting their Elo target uses the detected rating where available. Set an explicit target from 400–3000 if detection fails.
-- **Premoves** are on by default in browser play and off by default in `perfect`. Enable them in the site settings, or pass `--no-premove` to disable them for the run.
+### Full strength with clock management
+
+```sh
+./play perfect
+```
+
+**No Elo or seconds argument is required.** Stockfish uses both players’ remaining time and your increment when it can read them. It allocates search time based on the position and clock, while leaving time to submit the move. If the clock is unavailable, it uses a fallback search budget. Premoves are off by default.
+
+`./play perfect --seconds 3` is optional and caps each search at three seconds. Stockfish can still move sooner. To enable premoves explicitly, add `--premove` and enable them in the site’s settings.
+
+### One game at a target rating
+
+```sh
+./play once
+```
+
+Omit the rating to use your detected account rating. If it cannot be read, or you want to choose a different target, run `./play once 1600`. Explicit targets range from 400 to 3000. The target influences move selection and pacing. The controller also considers the game phase, position complexity, remaining time, and increment when available. It speeds up under clock pressure. The target is approximate and does not guarantee a particular playing strength or result.
+
+### Repeat games
+
+```sh
+./play repeat
+./play repeat --games 10
+./play repeat 1600 --minutes 30
+```
+
+The Elo, game limit, and time limit are all optional. Without an Elo, the app attempts to detect your rating. In browser repeat, the opponent’s rating takes precedence when available, and the selected or detected rating is the fallback. Results feed into an adjustment toward a 75% win rate. See [Repeat and recover a session](#repeat-and-recover-a-session) for when it stops and how to resume.
+
+### Full strength with a fixed search time
+
+```sh
+./play
+```
+
+This uses full-strength Stockfish with a one-second search budget per move. `./play browser` does the same thing. Add `--seconds 3` to set a different fixed search budget, or use `perfect` for clock-managed search. Add `--human 1600` to select a rating instead. Using `--human` by itself requests rating detection, except when explicitly pinning a Lichess game.
+
+### Pin an exact game
+
+```sh
+./play --private "GAME_URL" --color black
+```
+
+Replace `GAME_URL` with the URL of the game already open in Chrome. In this mode, `--color white` or `--color black` is required. For a pinned Lichess game, provide a number if you use `--human`, such as `--human 1600`.
+
+Regular browser play uses premoves by default when the site supports them and they are enabled. Add `--no-premove` to disable them for that run. The controller only queues a premove if it can verify that it would be legal exclusively after the predicted reply.
+
+## Other commands
+
+| Command | What it does | Optional settings |
+| --- | --- | --- |
+| `./play overlay` | Shows analysis without taking control until you click **Take Over**. | `--elo 1600`, `--elo-source white` or `black`, `--seconds 0.6` |
+| `./play continue` | Resumes the most recently saved browser repeat session. | `--site lichess` or `--site chesscom` if you have two sessions |
+| `./play local` | Plays an interactive game in the terminal. Stockfish is White and searches for 30 seconds per move by default. | `--side black` to play White, `--seconds 1`, `--fen`, `--syzygy`, `--pgn` |
+| `./play assist` | Prints a move for you to make manually, then asks for the reply. Default search time is five seconds. | `--side black`, `--seconds 5` |
+| `./play demo` | Plays both sides in the terminal. The stronger engine searches for 0.15 seconds per move by default. | `--seconds 1`, `--pgn games.pgn` |
+| `./play extract lichess USERNAME 20` | Exports up to 20 completed games and available clock data. Replace `lichess` with `chesscom` for Chess.com. | `--out exports/lichess`, or use `--pgn` and `--games` to import a file |
+
+`local` and `assist` accept standard notation, such as `Nf3`, or coordinates, such as `g1f3`. Type `undo` or `quit` in either mode. In `local`, use `claim` to claim an available draw. Run `./play --help` or add `--help` to a subcommand for its full options.
 
 ## Overlay controls
+
+After completing Chrome setup, run `./play overlay` from the project folder and approve the connection if prompted. Return to the chess tab to see the panel.
 
 ![Stockfish Player overlay with green move arrows, an evaluation bar, and the Elo menu beside a sample board](docs/overlay.png)
 
@@ -134,20 +176,6 @@ To recover an older Lichess session without a checkpoint, export a newest-first 
 ```
 
 Supply the total adjustment as of the last counted game. Add `--games` for the original total game limit or `--minutes` for the time budget remaining when seeding. `--replace` overwrites an existing checkpoint.
-
-## Lichess BOT account
-
-Use a dedicated [Lichess BOT account](https://lichess.org/api#operation/botAccountUpgrade) and a token with `bot:play` scope. Set the token locally as `LICHESS_BOT_TOKEN` in the same terminal. Keep the token out of scripts, logs, and Git commits.
-
-```sh
-./play once 1600 --lichess
-./play repeat 1600 --lichess --games 30
-./play repeat 1600 --lichess --games 30 --opponent USERNAME --clock 3+2
-```
-
-Set the token with `export LICHESS_BOT_TOKEN="YOUR_TOKEN"` in macOS or Linux, or `$env:LICHESS_BOT_TOKEN = "YOUR_TOKEN"` in PowerShell.
-
-Omit `--opponent` to wait for incoming casual timed standard challenges. With it, the BOT sends challenges that the opponent accepts.
 
 ## Export games
 
