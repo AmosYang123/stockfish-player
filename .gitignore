@@ -1,0 +1,15 @@
+.venv/
+.bot-chrome/
+__pycache__/
+.pytest_cache/
+.coverage
+.engine-download/
+engine/
+exports/
+*.pgn
+move_times.csv
+.lichess-repeat/
+.chesscom-repeat/
+.env
+.env.*
+.DS_Store

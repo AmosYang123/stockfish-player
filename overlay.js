@@ -1,0 +1,699 @@
+(() => {
+  const lichess = location.hostname.replace(/^www\./, '') === 'lichess.org';
+  const greens = ['#527d2c', '#83a94d', '#acc875'];
+  const yellow = '#f4c451';
+  let host;
+  let panel;
+  let canvas;
+  let bar;
+  let barFill;
+  let toggle;
+  let source;
+  let manual;
+  let manualForm;
+  let status;
+  let rows;
+  let settings;
+  let pendingSettings;
+  let boardElement;
+  let observer;
+  let timeout;
+  let drawingKey;
+  let positionSample;
+  let generation = 0;
+  let wake;
+  let notice;
+  let clock;
+  let lastKey;
+  let ranks = [];
+  let preview;
+  let repaint;
+  let takeover;
+  let takeoverStatus;
+  let takeoverAction;
+  let takingOver = false;
+  let expandPanel;
+  let narrowExpanded = false;
+
+  function clocks(bottomColor, localColor = bottomColor) {
+    const bottom = lichess
+      ? document.querySelector('.rclock-bottom,.rclock-' + bottomColor)
+      : document.querySelector('#board-layout-player-bottom .clock-component,.clock-bottom');
+    const top = lichess
+      ? document.querySelector('.rclock-top,.rclock-' + (bottomColor === 'white' ? 'black' : 'white'))
+      : document.querySelector('#board-layout-player-top .clock-component,.clock-top');
+    const own = localColor === bottomColor ? bottom : top;
+    const other = own === bottom ? top : bottom;
+    const read = node => (node?.querySelector('.time') ?? node)?.textContent.trim();
+    const running = node => node?.matches('.running,.clock-player-turn,.clock-running') ||
+      !!node?.querySelector('.running,.clock-player-turn,.clock-running');
+    return {localColor, remaining: read(own), opponent: read(other),
+      running: running(own) ? localColor : running(other) ? (localColor === 'white' ? 'black' : 'white') : null};
+  }
+
+  function visibleRating(container, selector) {
+    const values = new Set();
+    for (const node of container.querySelectorAll(selector)) {
+      if (!node.getClientRects().length) continue;
+      const match = node.textContent.trim().match(/^\(?\s*(\d{1,4}|\d,\d{3})\??\s*\)?$/);
+      if (match) values.add(ratingValue(match[1].replace(',', '')));
+    }
+    return values.size === 1 ? [...values][0] : null;
+  }
+
+  function ratingValue(value) {
+    const number = Number(String(value ?? '').replace(/\?$/, ''));
+    return Number.isInteger(number) && number > 0 && number <= 9999 ? number : null;
+  }
+
+  function readRoundMoves() {
+    const list = document.querySelector('.round__app app');
+    if (!list) return {};
+    const nodes = [...list.querySelectorAll('z7yx')].filter(node => node.textContent.trim() !== '…');
+    if (!nodes.length) return {};
+    const moves = nodes.map(node => [...node.childNodes]
+      .filter(child => child.nodeType === Node.TEXT_NODE)
+      .map(child => child.textContent).join('').trim());
+    const selected = nodes.findIndex(node => node.classList.contains('a1t'));
+    // The round move list has no highlighted move while viewing the initial position.
+    return {moves, selected: selected + 1};
+  }
+
+  function position(chesscomBoard) {
+    if (lichess) {
+      const wrap = document.querySelector('.round__app .main-board .cg-wrap')
+        || document.querySelector('.round__app .cg-wrap')
+        || document.querySelector('main .main-board .cg-wrap, main .analyse__board .cg-wrap')
+        || document.querySelector('main .cg-wrap, .cg-wrap');
+      const analysis = globalThis.site?.analysis ?? globalThis.lichess?.analysis;
+      const round = globalThis.site?.round;
+      const controller = analysis?.node ? analysis : round;
+      const data = controller?.data;
+      const step = round?.data?.steps?.find(node => node.ply === round.ply);
+      const flipped = wrap?.classList.contains('orientation-black');
+      const top = visibleRating(document, '.ruser-top rating');
+      const bottom = visibleRating(document, '.ruser-bottom rating');
+      const ratings = {white: flipped ? top : bottom, black: flipped ? bottom : top};
+      for (const player of [data?.player, data?.opponent]) {
+        if (player?.color === 'white' || player?.color === 'black') {
+          ratings[player.color] = ratingValue(player.rating) ?? ratings[player.color];
+        }
+      }
+      const board = wrap?.querySelector('cg-board');
+      const roundVariant = [...(wrap?.closest('.round__app')?.classList ?? [])]
+        .find(name => name.startsWith('variant-'))?.slice(8);
+      const playerControls = wrap?.closest('.round__app.variant-standard')
+        ?.querySelector('.rcontrols .ricons');
+      watch(board, board);
+      return {
+        fen: analysis?.node?.fen ?? step?.fen ?? null,
+        variant: data?.game?.variant?.key ?? roundVariant,
+        initialFen: round?.data?.steps?.[0]?.fen,
+        playerControls: !!playerControls,
+        ratings,
+        ...clocks(flipped ? "black" : "white",
+          data?.player?.spectator === false ? data.player.color : undefined),
+        ...readRoundMoves(),
+      };
+    }
+
+    const game = chesscomBoard?.game ?? chesscomBoard?._game;
+    const read = method => {
+      try {
+        return typeof game?.[method] === 'function' ? game[method]() : null;
+      } catch {
+        return null;
+      }
+    };
+    const root = chesscomBoard.shadowRoot ?? chesscomBoard;
+    watch(chesscomBoard, root);
+    const headers = read('getHeaders') ?? {};
+    const ratingsByPanel = side => {
+      const selectors = [
+        `#board-layout-player-${side}`, `.board-layout-player-${side}`,
+        `.player-component.player-${side}`, `[data-cy="player-${side}"]`,
+        `[data-cy="${side}-player"]`,
+      ];
+      const ratingSelectors = '.user-tagline-rating, .player-rating, [data-cy="player-rating"], [data-cy="user-rating"]';
+      const panels = [...document.querySelectorAll(selectors.join(','))]
+        .filter(el => el.getClientRects().length);
+      for (const el of panels) {
+        const rating = visibleRating(el, ratingSelectors);
+        if (rating !== null) return rating;
+      }
+      return null;
+    };
+    const flipped = chesscomBoard.classList.contains('flipped') || !!root.querySelector('.board.flipped');
+    const playingAs = read('getPlayingAs');
+    const local = playingAs === 'w' || playingAs === 'white' ? 'white'
+      : playingAs === 'b' || playingAs === 'black' ? 'black' : undefined;
+    return {
+      fen: read('getFEN'),
+      variant: read('getVariant'),
+      ...clocks(flipped ? "black" : "white", local),
+      busy: read('isDragging') === true || read('isAnimating') === true,
+      ratings: {
+        white: ratingValue(headers.WhiteElo) ?? ratingsByPanel(flipped ? 'top' : 'bottom'),
+        black: ratingValue(headers.BlackElo) ?? ratingsByPanel(flipped ? 'bottom' : 'top'),
+      },
+    };
+  }
+
+  function clearArrows() {
+    if (canvas) canvas.hidden = true;
+    if (rows) rows.replaceChildren();
+    if (status?.textContent.startsWith('Eval ')) status.textContent = 'Updating…';
+    drawingKey = undefined;
+  }
+
+  function watch(board, root) {
+    if (board === boardElement) return;
+    observer?.disconnect();
+    boardElement = board;
+    positionSample = (positionSample ?? 0) + 1;
+    generation++;
+    clearArrows();
+    if (!board) return;
+    observer = new MutationObserver(changes => {
+      if (changes.some(change => {
+        if (change.type === 'attributes') {
+          const node = change.target;
+          return node === board || node.matches('piece, .piece, .board');
+        }
+        return [...change.addedNodes, ...change.removedNodes].some(node =>
+          node.nodeType === Node.ELEMENT_NODE &&
+          (node.matches('piece, .piece') || node.querySelector('piece, .piece')));
+      })) {
+        positionSample++;
+        wake?.();
+      }
+    });
+    const options = {subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'style']};
+    observer.observe(board, options);
+    if (root !== board) observer.observe(root, options);
+  }
+
+  function mount() {
+    host = document.createElement('div');
+    host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483646;pointer-events:none';
+    const shadow = host.attachShadow({mode: 'closed'});
+    shadow.innerHTML = `
+      <style>
+        [hidden] { display: none !important; }
+        canvas { position: absolute; pointer-events: none; }
+        #eval-bar { position: absolute; width: 12px; overflow: hidden; pointer-events: none;
+          background: #292722; border-radius: 4px; box-shadow: 0 0 0 1px #151411cf;
+          transition: opacity 180ms ease; }
+        #eval-fill { position: absolute; inset: 0; height: 100%; background: #f4f0e5;
+          transform: scaleY(.5); transform-origin: bottom; transition: transform 420ms cubic-bezier(.22,1,.36,1); }
+        #eval-bar[data-flipped="true"] #eval-fill { transform-origin: top; }
+        #eval-bar[data-pending="true"] { opacity: .55; }
+        section { --ink: #24231f; --surface: #302e29; --line: #45423a; --text: #f5f1e7;
+          --muted: #c7c0af; --accent: #b9d38c; position: absolute;
+          width: min(224px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto;
+          box-sizing: border-box; color: var(--text); background: var(--ink); border: 1px solid #4a473d;
+          border-radius: 12px; box-shadow: 0 12px 32px #100e0a75; font: 13px/1.35 system-ui, sans-serif;
+          pointer-events: auto; }
+        header { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          padding: 9px 12px; background: var(--surface); border-bottom: 1px solid var(--line); }
+        header strong { font-size: 14px; letter-spacing: -.015em; }
+        header > div { display: flex; gap: 2px; }
+        section[data-folded="true"] #details { display: none; }
+        button, input { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line);
+          border-radius: 6px; }
+        button { cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease; }
+        button:hover { background: #444137; }
+        button:focus-visible, input:focus-visible, #rows > div[tabindex]:focus-visible {
+          outline: 2px solid var(--accent); outline-offset: -2px; }
+        header button { background: transparent; border: 0; color: var(--muted); padding: 3px 7px; }
+        #details { padding: 11px 12px 12px; }
+        #summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+          gap: 4px 8px; min-height: 24px; }
+        #status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere;
+          font-variant-numeric: tabular-nums; }
+        #status[data-score="true"] { color: var(--text); font-size: 16px; font-weight: 700; }
+        #clock { padding: 2px 6px; border-radius: 4px; color: var(--text); background: var(--surface);
+          font: 700 12px/1.4 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+        #clock[data-compact="true"] { color: #231b0b; background: #f4c451; }
+        #notice { margin: 4px 0 0; color: var(--accent); font-size: 12px; font-weight: 650; }
+        #rows:not(:empty) { margin-top: 7px; background: var(--surface); border-radius: 7px; }
+        #rows > div { display: grid; grid-template-columns: 15px 1fr auto; gap: 8px;
+          align-items: center; padding: 6px 8px; font-variant-numeric: tabular-nums; }
+        #rows > div + div { border-top: 1px solid var(--line); }
+        #rows > div[tabindex]:hover, #rows > div:focus-visible { background: #3c3a31; }
+        #rows > div > :nth-child(2) { font-weight: 700; }
+        #rows > div > :last-child { color: var(--muted); font-size: 12px; }
+        .rank { text-align: center; color: #171810; border-radius: 3px; font-size: 10px; font-weight: 750; }
+        #elo { border-top: 1px solid var(--line); margin-top: 11px; padding-top: 9px; }
+        #elo-label { color: var(--muted); font-size: 12px; font-weight: 650; }
+        #elo-sources { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 5px; }
+        #elo-sources button { padding: 4px; font-size: 12px; }
+        #elo-sources button[aria-pressed="true"] { background: #3c482c; border-color: #778e50; color: #e1efc9; }
+        #elo-form { display: flex; gap: 5px; margin-top: 6px; }
+        #elo-form button { padding: 3px 7px; }
+        input { min-width: 0; flex: 1; padding: 3px 6px; }
+        #takeover { display: block; width: calc(100% - 24px); margin: 0 12px 11px; padding: 6px;
+          background: #4b612f; border-color: #668244; color: #f6faed; font-weight: 700; }
+        #takeover:hover { background: #5c743b; }
+        #takeover[data-active="true"] { background: #704333; border-color: #a36753; }
+        #takeover-status { color: var(--muted); margin: -4px 12px 10px; font-size: 12px; }
+        #takeover-status[data-error="true"] { color: #ffad9e; }
+        section[data-compact="true"] #elo { display: none; }
+        @media (prefers-reduced-motion: reduce) { #eval-bar, #eval-fill, button { transition: none; } }
+      </style>
+      <canvas aria-hidden="true" hidden></canvas>
+      <div id="eval-bar" role="img" aria-label="Evaluation bar" hidden><div id="eval-fill"></div></div>
+      <section aria-label="Stockfish overlay" hidden>
+        <header><strong>Stockfish</strong><div>
+          <button id="expand-panel" type="button" aria-controls="details" hidden>Expand</button>
+          <button id="hide-overlay" type="button" aria-expanded="true">Hide</button>
+        </div></header>
+        <div id="details">
+          <div id="summary">
+            <div id="status" role="status"></div>
+            <div id="clock" hidden></div>
+          </div>
+          <div id="notice" hidden></div>
+          <div id="rows"></div>
+          <div id="elo">
+            <div id="elo-label">Elo</div>
+            <div id="elo-sources" role="group" aria-labelledby="elo-label">
+              <button type="button" data-source="off">Off</button>
+              <button type="button" data-source="manual">Manual</button>
+              <button type="button" data-source="white">White</button>
+              <button type="button" data-source="black">Black</button>
+            </div>
+            <form id="elo-form" hidden>
+              <input type="number" min="400" max="3000" step="1" required aria-label="Target Elo">
+              <button type="submit">Apply</button>
+            </form>
+          </div>
+        </div>
+        <button id="takeover" type="button" hidden>Take Over</button>
+        <div id="takeover-status" role="status" hidden></div>
+      </section>`;
+    canvas = shadow.querySelector('canvas');
+    bar = shadow.querySelector('#eval-bar');
+    barFill = shadow.querySelector('#eval-fill');
+    panel = shadow.querySelector('section');
+    toggle = shadow.querySelector('#hide-overlay');
+    expandPanel = shadow.querySelector('#expand-panel');
+    narrowExpanded = false;
+    expandPanel.addEventListener('click', () => {
+      narrowExpanded = !narrowExpanded;
+      setFolded(!narrowExpanded);
+      wake?.();
+    });
+    source = shadow.querySelector('#elo-sources');
+    manualForm = shadow.querySelector('#elo-form');
+    manual = shadow.querySelector('input');
+    status = shadow.querySelector('#status');
+    rows = shadow.querySelector('#rows');
+    clock = shadow.querySelector('#clock');
+    notice = shadow.querySelector('#notice');
+    takeover = shadow.querySelector('#takeover');
+    takeoverStatus = shadow.querySelector('#takeover-status');
+    takeover.addEventListener('click', () => {
+      takeoverAction = takingOver || takeoverAction === 'start' ? 'stop' : 'start';
+      if (takeoverAction === 'start') setTakeover(true, 'Starting takeover…');
+      else takeoverStatus.textContent = 'Stopping…';
+      wake?.();
+    });
+
+    function save(change) {
+      settings = {...settings, ...change};
+      pendingSettings = settings;
+      clearArrows();
+      syncControls();
+    }
+    toggle.addEventListener('click', () => save({hidden: !settings.hidden}));
+    source.addEventListener('click', event => {
+      const next = event.target.closest('button[data-source]')?.dataset.source;
+      if (!next || next === settings.source) return;
+      save({source: next});
+      if (next === 'manual') {
+        manual.focus();
+        manual.select();
+      }
+    });
+    manualForm.addEventListener('submit', event => {
+      event.preventDefault();
+      save({manual: manual.valueAsNumber});
+    });
+    manual.addEventListener('keydown', event => event.stopPropagation());
+    for (const [enter, exit] of [['pointerover', 'pointerout'], ['focusin', 'focusout']]) {
+      rows.addEventListener(enter, event => {
+        const row = event.target.closest('[data-reply]');
+        if (!row || row.contains(event.relatedTarget)) return;
+        preview = row.dataset.reply;
+        repaint?.();
+      });
+      rows.addEventListener(exit, event => {
+        const row = event.target.closest('[data-reply]');
+        if (!row || row.contains(event.relatedTarget)) return;
+        preview = null;
+        repaint?.();
+      });
+    }
+    document.documentElement.append(host);
+  }
+
+  function setFolded(folded) {
+    panel.dataset.folded = String(folded);
+    const label = folded ? 'Expand' : 'Collapse';
+    if (expandPanel.textContent !== label) expandPanel.textContent = label;
+    expandPanel.setAttribute('aria-expanded', String(!folded));
+  }
+
+  function syncControls() {
+    toggle.textContent = settings.hidden ? 'Show' : 'Hide';
+    toggle.setAttribute('aria-expanded', String(!settings.hidden));
+    panel.querySelector('#details').hidden = settings.hidden;
+    if (settings.hidden) bar.hidden = true;
+    for (const button of source.children) {
+      const pressed = String(button.dataset.source === settings.source);
+      if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+    }
+    manualForm.hidden = settings.source !== 'manual';
+    const committed = String(settings.manual);
+    if (manual.defaultValue !== committed) {
+      manual.defaultValue = committed;
+      manual.value = committed;
+    } else if (manualForm.hidden && manual.value !== committed) {
+      manual.value = committed;
+    }
+  }
+
+  function addRow(rank, move, score, color, reply) {
+    const row = document.createElement('div');
+    if (reply) {
+      row.dataset.reply = reply;
+      row.tabIndex = 0;
+    }
+    const marker = document.createElement('span');
+    const notation = document.createElement('span');
+    const value = document.createElement('span');
+    marker.className = 'rank';
+    marker.style.background = color;
+    if (rank === '1') marker.style.color = '#fff';
+    marker.textContent = rank;
+    notation.textContent = move;
+    value.textContent = score;
+    row.append(marker, notation, value);
+    rows.append(row);
+  }
+
+  function arrow(ctx, uci, flipped, color, width, inset = false) {
+    function square(file, rank) {
+      const col = file.charCodeAt(0) - 97;
+      const row = Number(rank) - 1;
+      return [(flipped ? 7 - col : col) * 100 + 50, (flipped ? row : 7 - row) * 100 + 50];
+    }
+    const [x, y] = square(uci[0], uci[1]);
+    const [toX, toY] = square(uci[2], uci[3]);
+    const dx = toX - x;
+    const dy = toY - y;
+    const knight = Math.min(Math.abs(dx), Math.abs(dy)) === 100
+      && Math.max(Math.abs(dx), Math.abs(dy)) === 200;
+    // Knight arrows follow the long leg first, then turn toward the destination.
+    const elbow = knight ? (Math.abs(dx) > Math.abs(dy) ? [toX, y] : [x, toY]) : null;
+    const unit = (from, to) => {
+      const vx = to[0] - from[0];
+      const vy = to[1] - from[1];
+      const length = Math.hypot(vx, vy);
+      return [vx / length, vy / length];
+    };
+    const origin = [x, y];
+    const tip = [toX, toY];
+    const first = unit(origin, elbow ?? tip);
+    const last = elbow ? unit(elbow, tip) : first;
+    const start = [x + first[0] * 36, y + first[1] * 36];
+    const neck = [toX - last[0] * 36, toY - last[1] * 36];
+    const firstNormal = [-first[1], first[0]];
+    const lastNormal = [-last[1], last[0]];
+    const cornerNormal = [firstNormal[0] + lastNormal[0], firstNormal[1] + lastNormal[1]];
+    const offset = (point, normal, distance) => [
+      point[0] + normal[0] * distance, point[1] + normal[1] * distance,
+    ];
+
+    ctx.beginPath();
+    if (inset) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineJoin = 'miter';
+      ctx.lineCap = 'butt';
+      ctx.moveTo(...start);
+      if (elbow) ctx.lineTo(...elbow);
+      ctx.lineTo(neck[0] + last[0] * 6, neck[1] + last[1] * 6);
+      ctx.stroke();
+      return;
+    }
+
+    const half = width / 2;
+    const head = width * 1.15;
+    ctx.fillStyle = color;
+    ctx.moveTo(...offset(start, firstNormal, half));
+    if (elbow) ctx.lineTo(...offset(elbow, cornerNormal, half));
+    ctx.lineTo(...offset(neck, lastNormal, half));
+    ctx.lineTo(...offset(neck, lastNormal, head));
+    ctx.lineTo(...tip);
+    ctx.lineTo(...offset(neck, lastNormal, -head));
+    ctx.lineTo(...offset(neck, lastNormal, -half));
+    if (elbow) ctx.lineTo(...offset(elbow, cornerNormal, -half));
+    ctx.lineTo(...offset(start, firstNormal, -half));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function draw({lines, target, threat, clearBest}, flipped) {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.scale(canvas.width / 800, canvas.height / 800);
+    if (threat) {
+      const [file, rank] = threat.square;
+      const col = file.charCodeAt(0) - 97;
+      const row = Number(rank) - 1;
+      const left = (flipped ? 7 - col : col) * 100 + 5;
+      const top = (flipped ? row : 7 - row) * 100 + 5;
+      ctx.fillStyle = '#d679432c';
+      ctx.strokeStyle = '#e39a65';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(left, top, 90, 90, 10);
+      ctx.fill();
+      ctx.stroke();
+    }
+    for (let rank = lines.length - 1; rank >= 0; rank--) {
+      ctx.globalAlpha = rank === 0 ? 0.82 : clearBest ? 0.42 : 0.72;
+      arrow(ctx, lines[rank].uci, flipped, greens[rank], rank === 0 ? 23 : 22);
+    }
+    if (target) {
+      const overlap = lines.some(line => line.uci.slice(0, 4) === target.uci.slice(0, 4));
+      ctx.globalAlpha = overlap ? .93 : .8;
+      arrow(ctx, target.uci, flipped, yellow, overlap ? 8 : 23, overlap);
+    }
+    if (preview) {
+      ctx.globalAlpha = .8;
+      arrow(ctx, preview, flipped, '#94bed6', 18);
+    }
+    ctx.restore();
+    canvas.hidden = !lines.length && !target;
+  }
+
+  function render(payload) {
+    clearTimeout(timeout);
+    if (!takingOver) timeout = setTimeout(remove, 6000);
+    if (!payload.view) {
+      if (host) host.hidden = true;
+      clearArrows();
+      return;
+    }
+    if (payload.sample !== positionSample) return;
+    if (!host) mount();
+    if (payload.takingOver && !takingOver) setTakeover(true);
+    host.hidden = false;
+    panel.hidden = false;
+    settings = pendingSettings ?? payload.settings;
+    syncControls();
+    for (const color of ['white', 'black']) {
+      const button = source.querySelector(`[data-source="${color}"]`);
+      const label = color === 'white' ? 'White' : 'Black';
+      const rating = payload.ratings[color];
+      const text = rating ? `${label} · ${rating}` : label;
+      if (button.textContent !== text) button.textContent = text;
+    }
+
+    const [x, y, width, height] = payload.view.bounds;
+    const panelWidth = panel.offsetWidth;
+    const rightSide = x + width + panelWidth + 12 <= innerWidth;
+    const leftSide = !rightSide && x >= panelWidth + 14;
+    const narrow = !rightSide && !leftSide;
+    expandPanel.hidden = !narrow || settings.hidden || !!payload.compact;
+    setFolded(!expandPanel.hidden && !narrowExpanded);
+    const left = rightSide ? x + width + 6 : leftSide ? x - panelWidth - 6
+      : Math.max(8, x + width - panelWidth);
+    panel.style.left = `${Math.min(left, innerWidth - panelWidth - 8)}px`;
+    const top = rightSide || leftSide ? y : y + height + 6;
+    panel.dataset.compact = String(!!payload.compact);
+    clock.hidden = payload.clock == null;
+    clock.dataset.compact = panel.dataset.compact;
+    if (!clock.hidden) {
+      const seconds = Math.ceil(payload.clock);
+      const text = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+      if (clock.textContent !== text) clock.textContent = text;
+      const opponent = payload.opponentClock;
+      clock.title = [opponent == null ? '' : `Opponent: ${Math.ceil(opponent)}s`,
+        payload.increment == null ? '' : `Increment: ${payload.increment}s`,
+        payload.running ? `${payload.running} clock running` : ''].filter(Boolean).join(' · ');
+    }
+    takeover.hidden = !payload.offerTakeover && !takingOver;
+    if (!takingOver) {
+      const message = payload.takeoverMessage || '';
+      if (takeoverStatus.textContent !== message) takeoverStatus.textContent = message;
+      takeoverStatus.hidden = !payload.takeoverMessage;
+      takeoverStatus.dataset.error = String(!!payload.takeoverFailed);
+    }
+    const current = !pendingSettings;
+    const nextStatus = current ? payload.status || `Eval ${payload.result.score ?? payload.result.lines[0].score}` : 'Updating…';
+    const ratingStatus = ['white', 'black'].includes(settings.source) && !payload.elo
+      ? ' · Elo unavailable' : '';
+    const label = nextStatus + ratingStatus;
+    if (status.textContent !== label) status.textContent = label;
+    status.dataset.score = String(current && !!payload.result?.lines.length);
+    canvas.style.cssText = `left:${x}px;top:${y}px;width:${width}px;height:${height}px`;
+
+    let result = !settings.hidden && current ? payload.result : null;
+    if (payload.positionKey !== lastKey) {
+      lastKey = payload.positionKey;
+      ranks = [];
+      preview = null;
+    }
+    let message = '';
+    if (result?.lines.length) {
+      const [best, second, third] = result.lines;
+      const close = line => best.cp != null && line?.cp != null && best.cp - line.cp <= 15;
+      const clearBest = result.complete && second &&
+        (best.mate > 0 && !(second.mate > 0) || best.cp != null && second.cp != null && best.cp - second.cp >= 100);
+      if (result.forced) message = 'Only legal move';
+      else if (!payload.compact && clearBest) message = 'Clear best move';
+      else if (!payload.compact && result.complete && close(second) && close(third)) message = '3 good options';
+      const lines = [...result.lines];
+      const previousRank = line => ranks.indexOf(line.uci) < 0 ? Infinity : ranks.indexOf(line.uci);
+      for (let i = 0; i < lines.length;) {
+        let end = i + 1;
+        const anchor = lines[i].cp;
+        while (end < lines.length && anchor != null && lines[end].cp != null && anchor - lines[end].cp <= 15) end++;
+        lines.splice(i, end - i, ...lines.slice(i, end).sort((a, b) => previousRank(a) - previousRank(b)));
+        i = end;
+      }
+      ranks = lines.map(line => line.uci);
+      result = {...result, clearBest, lines: payload.compact ? [best] : lines,
+        target: payload.compact ? null : result.target};
+      if (result.threat && (!payload.compact || result.threat.label.startsWith('Mate'))) {
+        message = [message, result.threat.label].filter(Boolean).join(' · ');
+      } else if (payload.compact) {
+        result.threat = null;
+      }
+    }
+    notice.hidden = !message;
+    if (notice.textContent !== message) notice.textContent = message;
+    const share = result?.whiteShare ?? (current ? payload.terminalShare : null);
+    const barX = x >= 20 ? x - 17 : x + width + 17 <= innerWidth ? x + width + 5 : x + 4;
+    bar.style.left = `${barX}px`;
+    bar.style.top = `${y}px`;
+    bar.style.height = `${height}px`;
+    bar.hidden = settings.hidden || width <= 0 || height <= 0;
+    bar.dataset.flipped = String(payload.view.flipped);
+    bar.dataset.pending = String(share == null);
+    if (share != null) {
+      barFill.style.transform = `scaleY(${share / 100})`;
+      bar.setAttribute('aria-label', result?.lines[0]
+        ? `Evaluation from White’s perspective: ${result.score ?? result.lines[0].score}` : 'Final position evaluation');
+    } else {
+      bar.setAttribute('aria-label', 'Evaluation pending');
+      if (current && payload.status === 'Waiting for a verified position') barFill.style.transform = 'scaleY(.5)';
+    }
+    const key = JSON.stringify([result, payload.view.flipped, width, height, devicePixelRatio]);
+    if (drawingKey !== key) {
+      drawingKey = key;
+      rows.replaceChildren();
+      if (result) {
+        canvas.width = Math.max(1, Math.round(width * devicePixelRatio));
+        canvas.height = Math.max(1, Math.round(height * devicePixelRatio));
+        preview = null;
+        repaint = () => draw(result, payload.view.flipped);
+        repaint();
+        result.lines.forEach((line, i) => addRow(String(i + 1), line.san, line.score, greens[i], line.reply));
+        if (result.target) {
+          addRow('★', result.target.san, `${result.target.elo} Elo`, yellow, result.target.reply);
+        }
+      } else {
+        repaint = null;
+        canvas.hidden = true;
+      }
+    }
+    panel.style.top = `${Math.max(8, Math.min(top, innerHeight - panel.offsetHeight - 8))}px`;
+  }
+
+  function setTakeover(active, label) {
+    takingOver = active;
+    if (active) clearTimeout(timeout);
+    takeover.dataset.active = String(active);
+    takeover.textContent = active ? 'Stop' : 'Take Over';
+    takeoverStatus.textContent = label || (active ? 'Stockfish playing' : '');
+    takeoverStatus.hidden = !active;
+  }
+
+  function remove() {
+    clearTimeout(timeout);
+    observer?.disconnect();
+    boardElement = undefined;
+    host?.remove();
+    host = undefined;
+    drawingKey = undefined;
+    pendingSettings = undefined;
+    if (globalThis.__stockfishPlayerOverlay?.remove === remove) {
+      delete globalThis.__stockfishPlayerOverlay;
+    }
+  }
+
+  globalThis.__stockfishPlayerOverlay = {
+    position(board) {
+      const info = position(board);
+      return {...info, sample: positionSample, generation};
+    },
+    takeControls(active) {
+      const update = pendingSettings;
+      pendingSettings = undefined;
+      const action = active ? null : takeoverAction;
+      if (!active) takeoverAction = null;
+      if (action === 'stop' && takingOver) setTakeover(false);
+      return {settings: update, action};
+    },
+    waitForChange(ms) {
+      return new Promise(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          wake = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        wake = finish;
+      });
+    },
+    resetDisplay() {
+      clearArrows();
+      lastKey = null;
+      ranks = [];
+      preview = null;
+      if (barFill) barFill.style.transform = 'scaleY(.5)';
+    },
+    setTakeover,
+    takeoverStopped() {
+      return takeoverAction === 'stop';
+    },
+    render,
+    remove,
+  };
+})();

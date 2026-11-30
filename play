@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python="$project_dir/.venv/bin/python"
+if [ ! -x "$python" ]; then
+  echo "Python environment is missing. Follow the installation instructions in README.md." >&2
+  exit 1
+fi
+if [ -x /usr/bin/caffeinate ]; then
+  exec /usr/bin/caffeinate -i "$python" "$project_dir/launch.py" "$@"
+fi
+exec "$python" "$project_dir/launch.py" "$@"

@@ -1,0 +1,29 @@
+"""Dispatch the same commands from either platform launcher."""
+import runpy
+import sys
+
+from runtime import PROJECT
+
+
+def main():
+    args = sys.argv[1:]
+    command = args[0] if args else None
+    routes = {
+        "extract": ("extract_games", []),
+        "browser": ("browser_play", []),
+        "overlay": ("browser_overlay", []),
+        "perfect": ("browser_play", ["--perfect"]),
+        "local": ("play", ["perfect"]),
+    }
+    if command in routes:
+        module, prefix = routes[command]
+        args = prefix + args[1:]
+    else:
+        module = "play" if command in {"assist", "demo"} else "browser_play"
+    script = PROJECT / f"{module}.py"
+    sys.argv = [str(script), *args]
+    runpy.run_path(str(script), run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()
