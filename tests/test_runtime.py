@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-import runtime
+from stockfish_player import runtime
 
 
 @pytest.mark.parametrize(("platform", "relative"), [
@@ -39,7 +39,7 @@ def test_session_lock_released_and_contends_across_processes(tmp_path):
     child = """
 import sys
 from pathlib import Path
-from runtime import lock_session
+from stockfish_player.runtime import lock_session
 with Path(sys.argv[1]).open("a") as file:
     try:
         lock_session(file)
@@ -79,7 +79,7 @@ def test_launcher_routes(args, expected):
 
 def test_existing_repeat_checkpoint_loads_without_rewrite(monkeypatch, tmp_path):
     from contextlib import ExitStack
-    import browser_play
+    from stockfish_player import browser_play
 
     monkeypatch.setattr(browser_play, "CHESSCOM_REPEAT_STATE", tmp_path)
     checkpoint = tmp_path / "session.json"

@@ -18,7 +18,7 @@ import chess.engine
 import chess.pgn
 from playwright.sync_api import Error, sync_playwright
 
-from human import (
+from stockfish_player.human import (
     TimeManager,
     analyze_candidates,
     analyze_complexity,
@@ -30,8 +30,8 @@ from human import (
     prepare_reply,
     select_human_move,
 )
-from play import positive_seconds
-from runtime import ENGINE, PROJECT, chrome_port_file, lock_session, stockfish_path
+from stockfish_player.play import positive_seconds
+from stockfish_player.runtime import ENGINE, PROJECT, chrome_port_file, lock_session, stockfish_path
 
 # ---------------------------------------------------------------------------
 # Shared constants
@@ -2955,7 +2955,7 @@ def main():
 
     try:
         if mode and args.lichess:
-            import lichess_bot
+            from stockfish_player import lichess_bot
             lichess_bot.run(
                 args, lambda: chess.engine.SimpleEngine.popen_uci(stockfish_path()),
                 _choose_move, AUTO_ELO, calibrate_repeat_elo,

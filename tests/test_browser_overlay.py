@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import chess
 import chess.engine
 
-import browser_overlay as overlay
+from stockfish_player import browser_overlay as overlay
 
 
 def test_replay_uses_selected_ply_when_piece_placement_repeats():

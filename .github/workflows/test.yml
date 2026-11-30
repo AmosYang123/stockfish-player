@@ -53,4 +53,4 @@ jobs:
           .\.venv\Scripts\python.exe -m pytest -q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           'e4', 'quit' | .\play.cmd local --side black --seconds 0.1
-      - run: node --check overlay.js
+      - run: node --check stockfish_player/overlay.js

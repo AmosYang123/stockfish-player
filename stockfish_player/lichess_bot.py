@@ -8,7 +8,7 @@ from urllib.request import Request, urlopen
 
 import chess
 
-from human import TimeManager
+from stockfish_player.human import TimeManager
 
 
 class BotAPI:

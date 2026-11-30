@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import chess
 import pytest
 
-import lichess_bot
+from stockfish_player import lichess_bot
 
 
 def test_regular_account_cannot_start_bot_session(monkeypatch):

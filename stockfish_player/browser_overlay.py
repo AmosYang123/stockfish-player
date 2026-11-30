@@ -20,7 +20,7 @@ import chess
 import chess.engine
 from playwright.sync_api import Error, Page, sync_playwright
 
-from browser_play import (
+from stockfish_player.browser_play import (
     ChesscomSyncError,
     LichessSyncError,
     MovePreflightMismatch,
@@ -46,9 +46,9 @@ from browser_play import (
     snapshot,
     stockfish_strength_options,
 )
-from human import TimeManager, human_elo, parse_clock_text
-from play import positive_seconds
-from runtime import stockfish_path
+from stockfish_player.human import TimeManager, human_elo, parse_clock_text
+from stockfish_player.play import positive_seconds
+from stockfish_player.runtime import stockfish_path
 
 PAGE_SCRIPT = Path(__file__).with_name("overlay.js").read_text(encoding="utf-8")
 PAGE_API = "globalThis.__stockfishPlayerOverlay"

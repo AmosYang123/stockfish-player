@@ -9,7 +9,7 @@ import chess
 import chess.engine
 import chess.pgn
 
-from runtime import PROJECT, stockfish_path
+from stockfish_player.runtime import PROJECT, stockfish_path
 
 
 def positive_seconds(value):

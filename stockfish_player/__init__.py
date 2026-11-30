@@ -1,0 +1,1 @@
+"""Stockfish Player application modules."""

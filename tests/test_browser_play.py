@@ -18,9 +18,9 @@ import chess.engine
 import pytest
 from playwright.sync_api import Locator, Page
 
-import browser_play
-import human
-from browser_play import (
+from stockfish_player import browser_play
+from stockfish_player import human
+from stockfish_player.browser_play import (
     ENGINE,
     LICHESS_PIECE_ROLE,
     active_game_marker,

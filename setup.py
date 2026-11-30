@@ -18,7 +18,7 @@ from urllib.request import urlopen
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from runtime import ENGINE, PROJECT, SETUP_COMMAND, chrome_port_file, lock_session, stockfish_path
+from stockfish_player.runtime import ENGINE, PROJECT, SETUP_COMMAND, chrome_port_file, lock_session, stockfish_path
 
 
 RELEASE_URL = "https://github.com/official-stockfish/Stockfish/releases/download/sf_19"

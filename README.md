@@ -174,6 +174,13 @@ If automatic download is unavailable, download and extract the matching CPU buil
 | Windows | `engine/stockfish/stockfish.exe` |
 | Linux | `engine/stockfish/stockfish` |
 
+## Repository layout
+
+- `stockfish_player/` contains the application code and browser overlay.
+- `tests/` contains the regression suite.
+- `docs/` contains the README screenshot.
+- Run setup and the `play` or `play.cmd` launcher from the project root.
+
 ## License
 
 The project code is [MIT licensed](LICENSE). Stockfish is installed separately from the [official Stockfish 19 release](https://github.com/official-stockfish/Stockfish/releases/tag/sf_19) and is licensed under the [GNU GPLv3](https://github.com/official-stockfish/Stockfish/blob/master/Copying.txt).

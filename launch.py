@@ -2,7 +2,7 @@
 import runpy
 import sys
 
-from runtime import PROJECT
+from stockfish_player.runtime import PROJECT
 
 
 def main():
@@ -20,7 +20,7 @@ def main():
         args = prefix + args[1:]
     else:
         module = "play" if command in {"assist", "demo"} else "browser_play"
-    script = PROJECT / f"{module}.py"
+    script = PROJECT / "stockfish_player" / f"{module}.py"
     sys.argv = [str(script), *args]
     runpy.run_path(str(script), run_name="__main__")
 

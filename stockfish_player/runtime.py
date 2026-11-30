@@ -4,7 +4,7 @@ import shutil
 import sys
 from pathlib import Path
 
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parents[1]
 SETUP_COMMAND = "py -3.12 setup.py" if os.name == "nt" else "python3.12 setup.py"
 ENGINE_NAMES = {
     "darwin": "stockfish-macos-universal",
