@@ -13,3 +13,4 @@ move_times.csv
 .env
 .env.*
 .DS_Store
+.setup.lock

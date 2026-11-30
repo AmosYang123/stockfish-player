@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent
+SETUP_COMMAND = "py -3.12 setup.py" if os.name == "nt" else "python3.12 setup.py"
 ENGINE_NAMES = {
     "darwin": "stockfish-macos-universal",
     "win32": "stockfish.exe",
@@ -22,7 +23,7 @@ def stockfish_path(override=None):
         executable = shutil.which("stockfish")
         if executable:
             return str(Path(executable).resolve())
-        raise FileNotFoundError(f"Stockfish was not found. Install it at {ENGINE} or add it to PATH. See README.md.")
+        raise FileNotFoundError(f"Stockfish was not found. Run {SETUP_COMMAND}, install it at {ENGINE}, or add it to PATH. See README.md.")
     if not path.is_file():
         raise FileNotFoundError(f"Stockfish was not found at {path}. See README.md.")
     return str(path)

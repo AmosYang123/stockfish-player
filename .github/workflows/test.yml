@@ -12,46 +12,45 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: Stockfish Player
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: Stockfish Player
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: python -m venv .venv
-      - name: Install and test on macOS or Linux
+      - name: Install on a clean checkout
+        run: python setup.py
+      - name: Verify setup is reusable
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(python setup.py)
+          echo "$output"
+          [[ "$output" == *"Using existing Stockfish"* ]]
+          [[ "$output" == *"Using existing Python dependencies"* ]]
+          python setup.py --check
+      - name: Test on macOS or Linux
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          .venv/bin/python -m pip install -r requirements.txt pytest==8.4.2
-          mkdir -p .engine-download engine/stockfish
-          if [ "$RUNNER_OS" = macOS ]; then
-            asset=stockfish-macos-universal
-            engine=$asset
-          else
-            asset=stockfish-linux-x86-64-universal
-            engine=stockfish
-          fi
-          curl -fsSL "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/$asset.tar.gz" -o .engine-download/stockfish.tar.gz
-          tar -xzf .engine-download/stockfish.tar.gz -C .engine-download
-          cp ".engine-download/stockfish/$asset" "engine/stockfish/$engine"
-          chmod +x "engine/stockfish/$engine"
+          .venv/bin/python -m pip install pytest==8.4.2
           .venv/bin/python -m pytest -q
-          printf 'quit\n' | ./play local --side black --seconds 0.1
-      - name: Install and test on Windows
+          printf 'e4\nquit\n' | ./play local --side black --seconds 0.1
+      - name: Test on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest==8.4.2
-          New-Item -ItemType Directory -Force .engine-download, engine/stockfish | Out-Null
-          $asset = 'stockfish-windows-x86-64-universal'
-          Invoke-WebRequest "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/$asset.zip" -OutFile .engine-download/stockfish.zip
-          Expand-Archive .engine-download/stockfish.zip .engine-download -Force
-          Copy-Item ".engine-download/stockfish/$asset.exe" engine/stockfish/stockfish.exe
+          .\.venv\Scripts\python.exe -m pip install pytest==8.4.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m pytest -q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          'quit' | .\play.cmd local --side black --seconds 0.1
+          'e4', 'quit' | .\play.cmd local --side black --seconds 0.1
       - run: node --check overlay.js

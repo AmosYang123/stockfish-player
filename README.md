@@ -12,67 +12,34 @@ Play against Stockfish in your terminal, display engine analysis over a Chess.co
 
 ## Install
 
-Install [Python 3.12](https://www.python.org/downloads/) and [Git](https://git-scm.com/install/). Then clone this repository using GitHub’s **Code** button to copy its HTTPS URL. In the commands below, replace `REPOSITORY_URL` with that URL. Stockfish 19 is downloaded separately. For browser features, install [Google Chrome](https://support.google.com/chrome/answer/95346).
-
-### macOS
-
-In Terminal, run the following. The Stockfish download works on Apple silicon and Intel Macs.
+Install [Python 3.12](https://www.python.org/downloads/), then get the project. Use **Code → Download ZIP** on GitHub and extract the folder, or clone it if you have Git.
 
 ```sh
-git clone REPOSITORY_URL stockfish-player
+git clone https://github.com/AmosYang123/stockfish-player.git
 cd stockfish-player
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-mkdir -p .engine-download engine/stockfish
-curl -fL https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-macos-universal.tar.gz -o .engine-download/stockfish.tar.gz
-tar -xzf .engine-download/stockfish.tar.gz -C .engine-download
-cp .engine-download/stockfish/stockfish-macos-universal engine/stockfish/
-chmod +x engine/stockfish/stockfish-macos-universal
+```
+
+If you used the ZIP, open a terminal and `cd` into the extracted folder instead. Run these commands from that folder.
+
+**macOS and Linux**
+
+```sh
+python3.12 setup.py
 ./play local --side black --seconds 1
 ```
 
-### Windows
-
-In PowerShell, run the following. Set `$cpu` to `arm64` on Windows on ARM. Leave it as `x86-64` for 64-bit Intel or AMD.
+**Windows PowerShell**
 
 ```powershell
-git clone REPOSITORY_URL stockfish-player
-cd stockfish-player
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$cpu = 'x86-64'
-$asset = "stockfish-windows-$cpu-universal"
-New-Item -ItemType Directory -Force .engine-download, engine/stockfish | Out-Null
-Invoke-WebRequest "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/$asset.zip" -OutFile .engine-download/stockfish.zip
-Expand-Archive .engine-download/stockfish.zip .engine-download -Force
-Copy-Item ".engine-download/stockfish/$asset.exe" engine/stockfish/stockfish.exe
+py -3.12 setup.py
 .\play.cmd local --side black --seconds 1
 ```
 
-### Linux
+Setup creates the local Python environment, installs the dependencies, and uses an existing Stockfish if it can find one. Otherwise, it downloads and verifies the official Stockfish 19 build for your OS and CPU. Setup can be rerun after an interruption. If Linux reports that `venv` is unavailable, install your distribution’s Python 3.12 virtual environment package and rerun setup.
 
-Run the following in a shell. Install your distribution’s Python 3.12 virtual environment package if `venv` is unavailable. The script selects a Stockfish build for x86-64 or ARM64.
+When the local board opens, enter `e4` to see Stockfish reply as Black. Type `quit` to exit. The rest of this guide uses `./play`. On Windows, use `.\play.cmd` with the same arguments.
 
-```sh
-git clone REPOSITORY_URL stockfish-player
-cd stockfish-player
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-mkdir -p .engine-download engine/stockfish
-case "$(uname -m)" in
-  x86_64) cpu=x86-64 ;;
-  aarch64|arm64) cpu=arm64 ;;
-  *) echo "Select an engine for your CPU from the Stockfish release page." >&2; exit 1 ;;
-esac
-asset="stockfish-linux-$cpu-universal"
-curl -fL "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/$asset.tar.gz" -o .engine-download/stockfish.tar.gz
-tar -xzf .engine-download/stockfish.tar.gz -C .engine-download
-cp ".engine-download/stockfish/$asset" engine/stockfish/stockfish
-chmod +x engine/stockfish/stockfish
-./play local --side black --seconds 1
-```
-
-When the test opens a local board, enter `e4`. Stockfish should reply as Black. Type `quit` to exit. The rest of this guide uses `./play`. On Windows use `.\play.cmd` with the same arguments.
+To check readiness without installing anything, run `python3.12 setup.py --check` or `py -3.12 setup.py --check` on Windows. Chrome is only needed for browser features. [Install Google Chrome](https://support.google.com/chrome/answer/95346)
 
 ## Browser play with a regular account
 
@@ -191,11 +158,21 @@ Exports write `games.pgn` and `move_times.csv`. An existing pair in the output d
 
 | Symptom | What to check |
 | --- | --- |
-| Python or its virtual environment is missing | Check `python3.12 --version` or `py -3.12 --version` and rerun the install block from the project folder. |
-| Stockfish is missing or fails to start | Check the filename, CPU architecture, and executable permissions. The launcher uses the documented project path or Stockfish on `PATH`. Local commands also accept an explicit `--engine` path. |
+| Python or its virtual environment is missing | Check `python3.12 --version` or `py -3.12 --version` and rerun setup from the project folder. If the project was moved or Python was removed, rename the old `.venv` folder and rerun setup. |
+| Stockfish is missing or fails to start | Run setup again or use the manual install below. If setup finds a broken engine, move it aside or correct your `PATH` first. Local commands also accept an explicit `--engine` path. |
 | Chrome connection fails | Check the Chrome version, re-enable remote debugging in the Chrome instance with your board, and approve its connection dialog. |
 | Multiple games or an unverified board | Open just one active game tab, choose `--site` when applicable, and return the board to its latest move. |
 | Repeat stopped unexpectedly | Leave the game tab open and run `./play continue --site chesscom` or `./play continue --site lichess`. |
+
+### Manual Stockfish install
+
+If automatic download is unavailable, download and extract the matching CPU build from the [official Stockfish 19 release](https://github.com/official-stockfish/Stockfish/releases/tag/sf_19). Put its executable at the path below or make `stockfish` available on `PATH`. On macOS or Linux, use `chmod +x` on the installed executable if needed. Rerun setup to verify the engine.
+
+| Platform | Project executable path |
+| --- | --- |
+| macOS | `engine/stockfish/stockfish-macos-universal` |
+| Windows | `engine/stockfish/stockfish.exe` |
+| Linux | `engine/stockfish/stockfish` |
 
 ## License
 
