@@ -12,34 +12,50 @@ Play against Stockfish in your terminal, display engine analysis over a Chess.co
 
 ## Install
 
-Install [Python 3.12](https://www.python.org/downloads/), then get the project. Use **Code → Download ZIP** on GitHub and extract the folder, or clone it if you have Git.
+1. **Install Python 3.12.** On macOS or Linux, open Terminal and run `python3.12 --version`. On Windows, open PowerShell and run `py -3.12 --version`. You should see `Python 3.12.x`. [Download Python 3.12](https://www.python.org/downloads/)
 
-```sh
-git clone https://github.com/AmosYang123/stockfish-player.git
-cd stockfish-player
-```
+2. **Download Stockfish Player and open its folder in the terminal.** On GitHub, click **Code → Download ZIP**, then extract the ZIP. In Terminal or PowerShell, type `cd ` (including the space), drag the extracted folder into the window, and press Enter. Use the folder that contains `setup.py`.
 
-If you used the ZIP, open a terminal and `cd` into the extracted folder instead. Run these commands from that folder.
+   If you have Git, you can run these two commands instead.
 
-**macOS and Linux**
+   ```sh
+   git clone https://github.com/AmosYang123/stockfish-player.git
+   cd stockfish-player
+   ```
 
-```sh
-python3.12 setup.py
-./play local --side black --seconds 1
-```
+3. **Run setup.**
 
-**Windows PowerShell**
+   macOS or Linux
 
-```powershell
-py -3.12 setup.py
-.\play.cmd local --side black --seconds 1
-```
+   ```sh
+   python3.12 setup.py
+   ```
 
-Setup creates the local Python environment, installs the dependencies, and uses an existing Stockfish if it can find one. Otherwise, it downloads and verifies the official Stockfish 19 build for your OS and CPU. Setup can be rerun after an interruption. If Linux reports that `venv` is unavailable, install your distribution’s Python 3.12 virtual environment package and rerun setup.
+   Windows PowerShell
 
-When the local board opens, enter `e4` to see Stockfish reply as Black. Type `quit` to exit. The rest of this guide uses `./play`. On Windows, use `.\play.cmd` with the same arguments.
+   ```powershell
+   py -3.12 setup.py
+   ```
 
-To check readiness without installing anything, run `python3.12 setup.py --check` or `py -3.12 setup.py --check` on Windows. Chrome is only needed for browser features. [Install Google Chrome](https://support.google.com/chrome/answer/95346)
+   Wait for **Setup complete**. Setup prepares the Python environment and downloads Stockfish 19 if needed. If setup is interrupted, run the same command again.
+
+4. **Start a local game to check the installation.**
+
+   macOS or Linux
+
+   ```sh
+   ./play local --side black --seconds 1
+   ```
+
+   Windows PowerShell
+
+   ```powershell
+   .\play.cmd local --side black --seconds 1
+   ```
+
+   When the board appears, type `e4` and press Enter. Stockfish should reply as Black. Type `quit` and press Enter to exit.
+
+For setup errors, see [Troubleshooting](#troubleshooting). Run `python3.12 setup.py --check` on macOS or Linux or `py -3.12 setup.py --check` on Windows to check readiness. For browser features, [install Google Chrome](https://support.google.com/chrome/answer/95346) and follow the steps below.
 
 ## Browser play with a regular account
 
