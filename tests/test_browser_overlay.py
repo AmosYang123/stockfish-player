@@ -101,7 +101,7 @@ def test_first_suggestion_is_published_before_complete_analysis():
     engine = MagicMock()
     search = engine.analysis.return_value.__enter__.return_value
     search.would_block.return_value = False
-    reply = [chess.Move.from_uci(uci) for uci in ("e2e4", "e7e5")]
+    reply = [chess.Move.from_uci(uci) for uci in ("e2e4", "e7e5", "g1f3")]
     search.next.side_effect = [
         {"pv": reply, "score": chess.engine.PovScore(chess.engine.Cp(25), chess.WHITE),
          "depth": 2, "multipv": 1}, None,
@@ -110,7 +110,7 @@ def test_first_suggestion_is_published_before_complete_analysis():
 
     result = overlay.analyze(engine, board, 0.06, 1600, Event(), published.append, compact=True)
 
-    assert published[0]["lines"][0]["reply"] == "e7e5"
+    assert published[0]["lines"][0]["uci"] == "e2e4"
     assert not published[0]["complete"]
     assert result["complete"] and result["target"] is None
     assert engine.analysis.call_args.kwargs["multipv"] == 1
@@ -179,7 +179,7 @@ def test_overlay_updates_position_and_analysis_on_pinned_takeover_tab(monkeypatc
         active_page.return_value = MagicMock()
         assert next(updates) is None
         assert next(updates) is None
-        assert rendered[-1]["positionKey"] == moved.fen()
+        assert rendered[-1]["positionKey"] == [page.url, None, moved.fen()]
         assert rendered[-1]["result"] == analysis
         assert worker.submit.call_args.args[2] == moved
         assert active_page.call_count == 1
@@ -233,3 +233,21 @@ def test_position_replay_cache_respects_history_and_returns_independent_boards(m
         assert replay.call_count == 2
     finally:
         overlay.cached_replay.cache_clear()
+
+
+def test_opponent_prediction_favors_obvious_recapture_when_engine_scores_are_close():
+    board = chess.Board()
+    for san in ("e4", "d5", "exd5"):
+        board.push_san(san)
+
+    def line(moves, cp):
+        return {"pv": [chess.Move.from_uci(move) for move in moves],
+                "score": chess.engine.PovScore(chess.engine.Cp(cp), chess.BLACK)}
+
+    capture = line(("d8d5", "b1c3"), 0)
+    quiet = line(("g8f6", "g1f3"), 30)
+    assert overlay.predict_opponent(board, [quiet, capture], 1100, 1) == {
+        "move": "d8d5", "response": "b1c3",
+    }
+    clearly_better = line(("g8f6", "g1f3"), 300)
+    assert overlay.predict_opponent(board, [clearly_better, capture], 1100, 1)["move"] == "g8f6"

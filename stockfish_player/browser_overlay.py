@@ -27,7 +27,10 @@ from stockfish_player.browser_play import (
     active_game_marker,
     active_lichess_board,
     center,
+    chesscom_game_id,
     lichess_center,
+    lichess_game_id,
+    lichess_send_move,
     on_chesscom_game,
     on_lichess_game,
     run_chesscom,
@@ -44,6 +47,7 @@ from stockfish_player.browser_play import (
     placement_key,
     restore_position,
     snapshot,
+    send_move,
     stockfish_strength_options,
 )
 from stockfish_player.human import TimeManager, human_elo, parse_clock_text
@@ -169,11 +173,11 @@ def display_score(score):
     return "0.00" if cp == 0 else f"{cp / 100:+.2f}"
 
 
-def analyze(engine, board, seconds, elo, canceled, publish=None, compact=False):
+def analyze(engine, board, seconds, elo, canceled, publish=None, compact=False, opponent=None):
     if canceled.is_set():
         return None
     limit = chess.engine.Limit(time=seconds)
-    count = min(1 if compact else 3, board.legal_moves.count())
+    count = min(6 if opponent else 1 if compact else 3, board.legal_moves.count())
     first_sent = False
     depth = None
     current = {}
@@ -207,6 +211,9 @@ def analyze(engine, board, seconds, elo, canceled, publish=None, compact=False):
         publish(result.copy())
     if canceled.is_set():
         return None
+    if opponent:
+        result["prediction"] = predict_opponent(board, infos, *opponent)
+        return result
     if not compact and publish:
         result["threat"] = immediate_threat(board)
     if elo is not None and not compact and not canceled.is_set():
@@ -219,18 +226,45 @@ def analyze(engine, board, seconds, elo, canceled, publish=None, compact=False):
         )
         if move is not None and move in board.legal_moves and not canceled.is_set():
             target = {"uci": move.uci(), "san": board.san(move), "elo": model_elo}
-            if publish:
-                line = next((line for line in result["lines"] if line["uci"] == move.uci()), None)
-                if line:
-                    target["reply"] = line.get("reply")
-                else:
-                    after = board.copy()
-                    after.push(move)
-                    if after.legal_moves:
-                        reply = engine.analyse(after, chess.engine.Limit(time=0.08)).get("pv", [])
-                        target["reply"] = reply[0].uci() if reply else None
             result["target"] = target
     return result
+
+
+def predict_opponent(board, infos, rating, clock_pressure):
+    """Rank engine candidates using visible cues that make a move easier to spot."""
+    values = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3,
+              chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0}
+    rating = rating if rating is not None else 1600
+    salience = 0.5 + max(0, min(1, (2400 - rating) / 1600)) + 0.5 * clock_pressure
+    previous = board.peek() if board.move_stack else None
+    candidates = []
+    for info in infos:
+        pv = info.get("pv", ())
+        if not pv or pv[0] not in board.legal_moves or info.get("score") is None:
+            continue
+        move = pv[0]
+        score = info["score"].pov(board.turn).score(mate_score=10000)
+        cues = 12 if board.gives_check(move) else 0
+        if board.is_castling(move):
+            cues += 24
+        if board.is_capture(move):
+            victim = board.piece_type_at(move.to_square) or chess.PAWN
+            after = board.copy(stack=False)
+            after.push(move)
+            recapturable = any(reply.to_square == move.to_square
+                               for reply in after.generate_legal_captures())
+            cost = values[board.piece_type_at(move.from_square)] if recapturable else 0
+            cues += 15 + 9 * max(0, values[victim] - cost)
+            if previous and previous.to_square == move.to_square:
+                cues += 22
+        candidates.append((score + cues * salience, pv))
+    if not candidates:
+        return None
+    _, pv = max(candidates, key=lambda candidate: candidate[0])
+    after = board.copy(stack=False)
+    after.push(pv[0])
+    response = pv[1].uci() if len(pv) > 1 and pv[1] in after.legal_moves else None
+    return {"move": pv[0].uci(), "response": response}
 
 
 def analysis_payload(board, infos, complete):
@@ -239,16 +273,15 @@ def analysis_payload(board, infos, complete):
         if info.get("pv") and info.get("score") is not None:
             move = info["pv"][0]
             if move in board.legal_moves:
-                pv = info["pv"]
-                candidates.setdefault(move, (info["score"], pv[1].uci() if len(pv) > 1 else None))
-    ranked = sorted(candidates, key=lambda move: candidates[move][0].pov(board.turn), reverse=True)
+                candidates.setdefault(move, info["score"])
+    ranked = sorted(candidates, key=lambda move: candidates[move].pov(board.turn), reverse=True)
     lines = []
     for move in ranked:
-        score, reply = candidates[move]
+        score = candidates[move]
         relative = score.pov(board.turn)
         lines.append({"uci": move.uci(), "san": board.san(move), "score": display_score(score),
-                      "reply": reply, "cp": relative.score(), "mate": relative.mate()})
-    white_share = evaluation_share(candidates[ranked[0]][0].white()) if ranked else None
+                      "cp": relative.score(), "mate": relative.mate()})
+    white_share = evaluation_share(candidates[ranked[0]].white()) if ranked else None
     return {"lines": lines, "target": None, "whiteShare": white_share,
             "complete": complete, "forced": board.legal_moves.count() == 1,
             "score": lines[0]["score"] if lines else None}
@@ -429,7 +462,8 @@ def overlay_updates(browser, engine, worker, args, stop):
     takeover = None
     request = None
     clock_control = None
-    settings = {"source": args.elo_source, "manual": args.elo or 1600, "hidden": False}
+    settings = {"source": args.elo_source, "manual": args.elo or 1600, "hidden": False,
+                "showEval": True, "showMoves": True, "showThreats": True}
     if args.elo is not None:
         settings["source"] = "manual"
 
@@ -506,6 +540,30 @@ def overlay_updates(browser, engine, worker, args, stop):
                 offered = bool(live_route and view and board and board.legal_moves)
                 if site == "lichess":
                     offered = offered and bool(metadata.get("playerControls"))
+                position_key = [*scope, board.fen()] if board else None
+                can_play = bool(verified and offered and color in ("white", "black")
+                                and board.turn == player and takeover is None)
+                choice = controls.get("move")
+                if (choice and can_play and settings["showMoves"] and not settings["hidden"]
+                        and choice["position"] == position_key and result):
+                    shown = result["lines"] + ([result["target"]] if result["target"] else [])
+                    if any(line["uci"] == choice["uci"] for line in shown):
+                        move = chess.Move.from_uci(choice["uci"])
+                        if move in board.legal_moves:
+                            try:
+                                if site == "chesscom":
+                                    element = find_chesscom_board(page)
+                                    if element is not None:
+                                        send_move(page, element, board, move, view,
+                                                  chesscom_game_id(page.url))
+                                elif not lichess_send_move(page, board, move, view,
+                                                           lichess_game_id(page.url)):
+                                    raise MovePreflightMismatch("The selected board is no longer ready.")
+                            except (Error, RuntimeError) as error:
+                                takeover_message, takeover_failed = str(error), True
+                            else:
+                                takeover_message, takeover_failed = "", False
+                                continue
                 if takeover_requested:
                     eligible = verified and offered and (
                         active_game_marker(page) if site == "chesscom" else active_lichess_board(page)
@@ -523,7 +581,14 @@ def overlay_updates(browser, engine, worker, args, stop):
                     takeover_requested = False
                     continue
                 compact = remaining is not None and remaining <= 10
-                identity = (scope, board.fen(), elo) if board and not settings["hidden"] else None
+                opponent_turn = bool(offered and color in ("white", "black") and board.turn != player)
+                opponent = None
+                if opponent_turn:
+                    opponent_color = chess.COLOR_NAMES[board.turn]
+                    opponent = (ratings.get(opponent_color),
+                                2 if opponent_time is not None and opponent_time <= 10
+                                else 1 if opponent_time is not None and opponent_time <= 30 else 0)
+                identity = (scope, board.fen(), elo, opponent) if board and not settings["hidden"] else None
                 if identity != key or compact != mode:
                     canceled.set()
                     known = cached.get((identity, compact))
@@ -565,7 +630,7 @@ def overlay_updates(browser, engine, worker, args, stop):
                     "running": metadata.get("running") or (
                         chess.COLOR_NAMES[board.turn] if board and remaining is not None else None
                     ),
-                    "positionKey": board.fen() if board else None,
+                    "positionKey": position_key, "canPlay": can_play, "opponentTurn": opponent_turn,
                     "offerTakeover": offered, "takeoverMessage": takeover_message,
                     "takingOver": takeover is not None,
                     "takeoverFailed": takeover_failed,
@@ -581,7 +646,7 @@ def overlay_updates(browser, engine, worker, args, stop):
                         budget = min(args.seconds, remaining * 0.08 + increment * 0.5)
                     else:
                         budget = args.seconds
-                    future = worker.submit(analyze, engine, board, budget, elo, canceled, updates.put, compact)
+                    future = worker.submit(analyze, engine, board, budget, elo, canceled, updates.put, compact, opponent)
                     needs_search = False
 
                 if takeover is None:

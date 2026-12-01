@@ -23,6 +23,16 @@ Play against Stockfish in your terminal, display engine analysis over a Chess.co
    cd stockfish-player
    ```
 
+   **Optional macOS Terminal shortcut (zsh).** While you're in the folder containing `setup.py`, run these commands once to save its location in your zsh configuration.
+
+   ```zsh
+   printf 'alias stockfish=%q\n' "cd -- ${(q)PWD}" >> ~/.zshrc
+   printf "%s\n" "alias play='./play'" >> ~/.zshrc
+   source ~/.zshrc
+   ```
+
+   In any new Terminal window, type `stockfish` to jump to the project folder. Then run commands like `play --help` from inside that folder. The `play` shortcut also works for the `./play` examples below.
+
 3. **Run setup.**
 
    macOS or Linux
@@ -139,9 +149,11 @@ After completing Chrome setup, run `./play overlay` from the project folder and 
 
 ![Stockfish Player overlay with green move arrows, an evaluation bar, and the Elo menu beside a sample board](docs/overlay.png)
 
-In this example, the evaluation bar sits left of the board and the move list and Elo controls sit to the right. The bar shows the evaluation from White’s perspective and follows board orientation. The darkest green arrow marks the best move. Lighter greens mark the next choices. Hover or focus a move row to preview the reply. The overlay enters a compact view at 10 seconds on the clock.
+In this example, the evaluation bar sits left of the board and the move list and Elo controls sit to the right. The bar shows the evaluation from White’s perspective and follows board orientation. The darkest green arrow marks the best move. Lighter greens mark the next choices. On the opponent’s turn, blue shows their predicted move and purple shows your recommended response if they play it. The prediction weighs engine scores alongside captures, recaptures, checks, castling, rating, and time pressure. The overlay enters a compact view at 10 seconds on the clock.
 
 - **Manual**, **White**, and **Black** choose the rating behind the yellow arrow. **Off** hides it. Start with `--elo 1600` or `--elo-source black` to select a source from the terminal.
+- **Eval bar**, **Suggestions**, and **Threats** let you show or hide each independently.
+- Select a suggested move to play it on your turn in the active game.
 - **Hide** hides the analysis. Press **Ctrl+C** to close the overlay.
 - **Take Over** plays on the game tab using the selected Elo. **Off** uses full strength. The bar, suggestions, and clock can still update, and the controller stays pinned to the game tab when you switch tabs. Select **Stop** to return to manual control.
 
