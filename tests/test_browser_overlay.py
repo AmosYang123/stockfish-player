@@ -8,6 +8,25 @@ import chess.engine
 from stockfish_player import browser_overlay as overlay
 
 
+def test_active_page_finds_a_background_board_and_prefers_a_focused_board():
+    unrelated = MagicMock(url="https://example.com/")
+    home = MagicMock(url="https://www.chess.com/home")
+    home.locator.return_value.evaluate_all.return_value = None
+    lichess = MagicMock(url="https://lichess.org/analysis")
+    lichess.locator.return_value.evaluate_all.return_value = "hidden"
+    chesscom = MagicMock(url="https://www.chess.com/analysis")
+    chesscom.locator.return_value.evaluate_all.return_value = "hidden"
+    context = SimpleNamespace(pages=[unrelated, home, lichess])
+    browser = SimpleNamespace(contexts=[context])
+
+    assert overlay.active_page(browser) is lichess
+    unrelated.locator.assert_not_called()
+    context.pages.append(chesscom)
+    assert overlay.active_page(browser) is None
+    chesscom.locator.return_value.evaluate_all.return_value = "focused"
+    assert overlay.active_page(browser) is chesscom
+
+
 def test_replay_uses_selected_ply_when_piece_placement_repeats():
     moves = ["Nf3", "Nf6", "Ng1", "Ng8"]
     placement = chess.Board().board_fen()
@@ -112,6 +131,8 @@ def test_first_suggestion_is_published_before_complete_analysis():
 
     assert published[0]["lines"][0]["uci"] == "e2e4"
     assert not published[0]["complete"]
+    assert not published[0].get("settled")
+    assert published[1]["settled"] and published[1]["score"] == "+0.25"
     assert result["complete"] and result["target"] is None
     assert engine.analysis.call_args.kwargs["multipv"] == 1
     engine.play.assert_not_called()
@@ -187,6 +208,32 @@ def test_overlay_updates_position_and_analysis_on_pinned_takeover_tab(monkeypatc
         updates.close()
 
 
+def test_eval_session_hands_off_control_and_keeps_rendering_the_bar(monkeypatch):
+    browser, page, engine, worker = (MagicMock() for _ in range(4))
+    page.url = "https://www.chess.com/play/computer"
+    monkeypatch.setattr(overlay, "active_page", lambda _: page)
+    monkeypatch.setattr(overlay, "read_overlay_controls", lambda *_: {})
+    monkeypatch.setattr(overlay, "active_game_marker", lambda _: True)
+    monkeypatch.setattr(overlay, "read_position", lambda *_: (
+        chess.Board(), {"flipped": False}, {"localColor": "white"},
+    ))
+    args = SimpleNamespace(elo_source="off", elo=None, seconds=0.6, eval_only=True)
+    commands = MagicMock(side_effect=[None, "start", None])
+    updates = overlay.overlay_updates(browser, engine, worker, args, Event(),
+                                      terminal_action=commands)
+    try:
+        assert next(updates) is None
+        assert next(updates) is None
+        assert next(updates) == overlay.Takeover(page, "chesscom", chess.WHITE, None)
+        assert updates.send(("Manual control", False)) is None
+        frames = [call.args[1] for call in page.evaluate.call_args_list
+                  if ".render(" in call.args[0]]
+        assert len(frames) == 2
+        assert all(frame["evalOnly"] and not frame["canPlay"] for frame in frames)
+    finally:
+        updates.close()
+
+
 def test_takeover_resyncs_and_applies_live_elo_changes(monkeypatch):
     page, engine = MagicMock(), MagicMock()
     page.url = "https://www.chess.com/game/live/12345"
@@ -203,6 +250,7 @@ def test_takeover_resyncs_and_applies_live_elo_changes(monkeypatch):
         if len(runs) == 2:
             session.elo = 1250
             options["check_session"]()
+        return "1-0", chess.WHITE, 1250
 
     monkeypatch.setattr(overlay, "run_chesscom", controller)
     refresh = MagicMock()
@@ -247,7 +295,10 @@ def test_opponent_prediction_favors_obvious_recapture_when_engine_scores_are_clo
     capture = line(("d8d5", "b1c3"), 0)
     quiet = line(("g8f6", "g1f3"), 30)
     assert overlay.predict_opponent(board, [quiet, capture], 1100, 1) == {
-        "move": "d8d5", "response": "b1c3",
+        "move": "d8d5", "response": "b1c3", "confidence": "medium",
     }
     clearly_better = line(("g8f6", "g1f3"), 300)
-    assert overlay.predict_opponent(board, [clearly_better, capture], 1100, 1)["move"] == "g8f6"
+    prediction = overlay.predict_opponent(board, [clearly_better, capture], 1100, 1)
+    assert prediction["move"] == "g8f6"
+    assert prediction["confidence"] == "high"
+    assert overlay.predict_opponent(board, [capture], 1100, 1)["confidence"] == "low"

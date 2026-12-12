@@ -94,6 +94,12 @@ Stockfish Player detects which site the game is on and which side you are playin
 
 `./play perfect --seconds 3` is optional and caps each search at three seconds. Stockfish can still move sooner. To enable premoves explicitly, add `--premove` and enable them in the site’s settings.
 
+### Play for sacrifices
+
+Open a game on Chess.com or Lichess in Chrome, then run `./play brilliant`. Chess.com computer-bot games also work. Use `--site chesscom` or `--site lichess` to limit tab selection. For terminal play run `./play brilliant --local` with optional `--side`, `--fen`, and `--pgn`. Both browser and terminal play accept `--seconds` to change the two-second search limit.
+
+Brilliant mode looks for sound piece sacrifices and sometimes picks a harder-to-defend move at a small cost in evaluation. The terminal labels promising sacrifices **Brilliant candidate**. Check Chess.com Game Review, where available, for the site's classification.
+
 ### One game at a target rating
 
 ```sh
@@ -101,6 +107,8 @@ Stockfish Player detects which site the game is on and which side you are playin
 ```
 
 Omit the rating to use your detected account rating. If it cannot be read, or you want to choose a different target, run `./play once 1600`. Explicit targets range from 400 to 3000. The target influences move selection and pacing. The controller also considers the game phase, position complexity, remaining time, and increment when available. It speeds up under clock pressure. The target is approximate and does not guarantee a particular playing strength or result.
+
+Use `./play once --attach` or `./play repeat --attach` to skip the terminal confirmation and start as soon as an active board is detected. Focus the game you want in Chrome when several games are open.
 
 ### Repeat games
 
@@ -135,6 +143,7 @@ Regular browser play uses premoves by default when the site supports them and th
 | Command | What it does | Optional settings |
 | --- | --- | --- |
 | `./play overlay` | Shows analysis without taking control until you click **Take Over**. | `--elo 1600`, `--elo-source white` or `black`, `--seconds 0.6` |
+| `./play eval` | Shows the Stockfish evaluation bar while you play in Chrome. Type `bot` or `manual` in the same terminal to switch who plays. | `--seconds 0.6` |
 | `./play continue` | Resumes the most recently saved browser repeat session. | `--site lichess` or `--site chesscom` if you have two sessions |
 | `./play local` | Plays an interactive game in the terminal. Stockfish is White and searches for 30 seconds per move by default. | `--side black` to play White, `--seconds 1`, `--fen`, `--syzygy`, `--pgn` |
 | `./play assist` | Prints a move for you to make manually, then asks for the reply. Default search time is five seconds. | `--side black`, `--seconds 5` |
@@ -147,9 +156,13 @@ Regular browser play uses premoves by default when the site supports them and th
 
 After completing Chrome setup, run `./play overlay` from the project folder and approve the connection if prompted. Return to the chess tab to see the panel.
 
+Add `--eval` to a browser play command, such as `./play perfect --eval` or `./play repeat --eval`, to show the evaluation bar on the bot's board while it plays. Both run from the same command and stop together when you press **Ctrl+C**.
+
+To start in manual control, run `./play eval`. While the bar is visible, type `bot` and press **Enter** in the same terminal to let Stockfish take over the current game. Type `manual` and press **Enter** to take back control with the bar still visible.
+
 ![Stockfish Player overlay with green move arrows, an evaluation bar, and the Elo menu beside a sample board](docs/overlay.png)
 
-In this example, the evaluation bar sits left of the board and the move list and Elo controls sit to the right. The bar shows the evaluation from White’s perspective and follows board orientation. The darkest green arrow marks the best move. Lighter greens mark the next choices. On the opponent’s turn, blue shows their predicted move and purple shows your recommended response if they play it. The prediction weighs engine scores alongside captures, recaptures, checks, castling, rating, and time pressure. The overlay enters a compact view at 10 seconds on the clock.
+In this example, the evaluation bar sits left of the board and the move list and Elo controls sit to the right. The bar shows the evaluation from White’s perspective and follows board orientation. The darkest green arrow marks the best move. Lighter greens mark the next choices. On the opponent’s turn, blue shows their predicted move and purple shows your recommended response if they play it. A thin, light purple arrow indicates low confidence in the opponent prediction. Medium confidence uses a mid-width arrow, and high confidence uses a thick, dark purple arrow. Confidence reflects how far the predicted move ranks ahead of the next candidate. The prediction weighs engine scores alongside captures, recaptures, checks, castling, rating, and time pressure. The overlay enters a compact view at 10 seconds on the clock.
 
 - **Manual**, **White**, and **Black** choose the rating behind the yellow arrow. **Off** hides it. Start with `--elo 1600` or `--elo-source black` to select a source from the terminal.
 - **Eval bar**, **Suggestions**, and **Threats** let you show or hide each independently.

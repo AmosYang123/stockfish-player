@@ -18,6 +18,7 @@ import chess.engine
 import chess.pgn
 from playwright.sync_api import Error, sync_playwright
 
+from stockfish_player.brilliant import choose_brilliant
 from stockfish_player.human import (
     TimeManager,
     analyze_candidates,
@@ -162,7 +163,7 @@ def same_chesscom_game(url, expected_game_id):
     if expected_game_id is None:
         return True
     current_id = chesscom_game_id(url)
-    return current_id is None or current_id == expected_game_id
+    return current_id == expected_game_id
 
 
 def same_lichess_game(url, expected_game_id):
@@ -353,7 +354,7 @@ def check_position_loss(engine, board, move, remaining_budget):
 def _choose_move(engine, board, seconds, human_cfg, read_clocks_fn, is_active_fn,
                  prepared=None, *, clock_expected=False, strength_options=None,
                  opponent_think_seconds=None, allow_low_strength=False,
-                 clock_increment=0.0, search_cap=None, pace=True):
+                 clock_increment=0.0, search_cap=None, pace=True, brilliant=False):
     """Choose a move within a turn budget that leaves time for submission."""
     t0 = time.monotonic()
     my_clock, opp_clock = read_clocks_fn()
@@ -375,8 +376,11 @@ def _choose_move(engine, board, seconds, human_cfg, read_clocks_fn, is_active_fn
             white, black = (
                 (available, opp_clock) if board.turn == chess.WHITE else (opp_clock, available)
             )
+            cap = min(available, search_cap or available)
+            if remaining <= 5:
+                cap = min(cap, 0.08)
             limit = chess.engine.Limit(
-                time=min(available, search_cap or available),
+                time=cap,
                 white_clock=white, black_clock=black,
                 white_inc=clock_increment, black_inc=clock_increment,
             )
@@ -387,7 +391,9 @@ def _choose_move(engine, board, seconds, human_cfg, read_clocks_fn, is_active_fn
     else:
         # Keep a fixed UI/network reserve and spread the remaining clock across
         # future turns. Count increment only once the move has been submitted.
-        increment = (human_cfg[1].increment_seconds or 0.0) if human_cfg else 0.0
+        increment = (human_cfg[1].increment_seconds or 0.0) if human_cfg else (
+            clock_increment if brilliant else 0.0
+        )
         reserve = 0.45
         turn_budget = max(0.0, min(
             my_clock - reserve, my_clock / 20 + min(increment * 0.5, my_clock / 20),
@@ -405,6 +411,14 @@ def _choose_move(engine, board, seconds, human_cfg, read_clocks_fn, is_active_fn
             if move is not None:
                 return move
         return next(iter(board.legal_moves), None)
+
+    if brilliant:
+        if my_clock == 0 or not is_active_fn():
+            return None, 2, my_clock, ""
+        choice = choose_brilliant(engine, board, min(seconds, remaining_budget()))
+        if choice is None or not is_active_fn():
+            return None, 2, my_clock, ""
+        return choice.move, 2, my_clock, f" [{choice.describe()}]"
 
     if human_cfg is None:
         move = quick_move(seconds)
@@ -533,13 +547,22 @@ def _choose_move(engine, board, seconds, human_cfg, read_clocks_fn, is_active_fn
 
 def find_chesscom_board(page):
     """Locate the main visible Chess.com board element."""
-    for selector in CHESSCOM_BOARD_SELECTORS:
-        locator = page.locator(selector)
-        try:
-            if locator.count() >= 1 and locator.first.is_visible():
-                return locator.first
-        except Error:
-            continue
+    locator = page.locator(CHESSCOM_BOARD)
+    try:
+        index = locator.evaluate_all(
+            """(boards, selectors) => {
+              for (const selector of selectors) {
+                const index = boards.findIndex(board => board.matches(selector));
+                if (index !== -1) return index;
+              }
+              return -1;
+            }""",
+            [selector.removesuffix(":visible") for selector in CHESSCOM_BOARD_SELECTORS],
+        )
+        if index >= 0:
+            return locator.nth(index)
+    except Error:
+        pass
     return None
 
 
@@ -747,6 +770,27 @@ def result_visible(page):
     return False
 
 
+def chesscom_banner_result(page, player):
+    """Read explicit outcomes when the board controller has no result header."""
+    outcomes = {
+        "game aborted": ABORTED_ROUND,
+        "white won": "1-0",
+        "black won": "0-1",
+        "you won": "1-0" if player else "0-1",
+        "you lost": "0-1" if player else "1-0",
+        "you drew": "1/2-1/2",
+        "stalemate": "1/2-1/2",
+    }
+    banners = page.get_by_text(RESULT).all()
+    for banner in banners:
+        if banner.is_visible():
+            text = banner.inner_text(timeout=250).strip().lower().rstrip("!")
+            result = outcomes.get(text)
+            if result is not None:
+                return result
+    return None
+
+
 def bot_marker(page):
     """Return True when the Chess.com computer-bot marker is visible."""
     try:
@@ -922,8 +966,8 @@ def restore_position(page, pieces, element=None):
             return board
 
     matches = {}
-    for link in page.locator('a[href*="/analysis/explorer"][href*="moveList="]').all():
-        href = link.get_attribute("href")
+    links = page.locator('a[href*="/analysis/explorer"][href*="moveList="]')
+    for href in links.evaluate_all("links => links.map(link => link.getAttribute('href'))"):
         if not href:
             continue
         moves = parse_qs(urlsplit(href).query).get("moveList", [])
@@ -953,6 +997,62 @@ class LichessSyncError(RuntimeError):
 
 class MovePreflightMismatch(RuntimeError):
     """The browser board changed before any mouse input was sent."""
+
+
+def recover_browser_game(page, play, *, before_retry=lambda: None, check_cancel=lambda: None):
+    """Keep recovering the selected game until its result is known."""
+    url = page.url
+    initial_url = urlsplit(url)
+    game_id = lichess_game_id(url) or chesscom_game_id(url)
+
+    def same_game():
+        if page.is_closed():
+            return False
+        url = page.url
+        current_url = urlsplit(url)
+        if (current_url.scheme, current_url.netloc) != (initial_url.scheme, initial_url.netloc):
+            return False
+        if game_id:
+            return game_id == (lichess_game_id(url) or chesscom_game_id(url))
+        return current_url.path == initial_url.path
+
+    last_reason = None
+    while True:
+        try:
+            result = play()
+            if result[0] is not None:
+                return result
+            raise MovePreflightMismatch("The game result has not been verified.")
+        except (Error, ChesscomSyncError, LichessSyncError, MovePreflightMismatch) as error:
+            before_retry()
+            reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+            if last_reason != reason:
+                print(f"Rechecking the same game: {reason}", file=sys.stderr, flush=True)
+                last_reason = reason
+            time.sleep(0.10)
+            if not same_game():
+                print("Waiting for the selected game to return in its Chrome tab.",
+                      file=sys.stderr, flush=True)
+                while not same_game():
+                    check_cancel()
+                    if page.is_closed():
+                        raise
+                    # A browser call lets Playwright receive navigation events.
+                    try:
+                        page.evaluate("() => true")
+                    except Error:
+                        pass
+                    time.sleep(0.25)
+            check_cancel()
+
+
+def drag_piece(page, origin, destination, steps):
+    page.mouse.move(*origin)
+    try:
+        page.mouse.down()
+        page.mouse.move(*destination, steps=steps)
+    finally:
+        page.mouse.up()
 
 
 def send_move(page, element, board, move, view, expected_game_id=None, steps=6, *, click=False,
@@ -990,15 +1090,14 @@ def send_move(page, element, board, move, view, expected_game_id=None, steps=6, 
             element.scroll_into_view_if_needed(timeout=1000)
             return send_move(page, element, board, move, view, expected_game_id, steps,
                              click=click, scroll_if_needed=False)
-        raise RuntimeError(f"Chess.com input blocked: {obstruction}. Clear the board and continue.")
+        raise MovePreflightMismatch(f"Chess.com input blocked: {obstruction}.")
+    if not same_chesscom_game(page.url, expected_game_id):
+        raise MovePreflightMismatch("Chrome left the selected Chess.com board.")
     if click:
         page.mouse.click(*origin)
         page.mouse.click(*destination)
     else:
-        page.mouse.move(*origin)
-        page.mouse.down()
-        page.mouse.move(*destination, steps=steps)
-        page.mouse.up()
+        drag_piece(page, origin, destination, steps)
     if move.promotion:
         symbol = chess.piece_symbol(move.promotion)
         prefix = "w" if board.turn else "b"
@@ -1011,6 +1110,8 @@ def send_move(page, element, board, move, view, expected_game_id=None, steps=6, 
 
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
+            if not same_chesscom_game(page.url, expected_game_id):
+                raise MovePreflightMismatch("Chrome left the selected Chess.com board.")
             if option.count() == 1:
                 option.click(timeout=2000)
                 return
@@ -1024,7 +1125,7 @@ def send_move(page, element, board, move, view, expected_game_id=None, steps=6, 
             if actual == expected_pieces:
                 return
             time.sleep(0.05)
-        raise RuntimeError("Could not verify the promotion menu.")
+        raise ChesscomSyncError("Could not verify the promotion menu.")
 
 
 def _verified_history_extension(board, recovered, pieces):
@@ -1082,12 +1183,14 @@ def play_verified_premove(page, board, view, plan, read_board, read_history, squ
         if not game_active():
             return board
         pieces, latest = read_board()
-        if pieces != original or latest["flipped"] != view["flipped"]:
+        if pieces != original or not latest or latest["flipped"] != view["flipped"]:
             return board
-        page.mouse.move(*square_center(latest, response.from_square))
-        page.mouse.down()
+        origin = square_center(latest, response.from_square)
+        destination = square_center(latest, response.to_square)
+        page.mouse.move(*origin)
         try:
-            page.mouse.move(*square_center(latest, response.to_square), steps=3)
+            page.mouse.down()
+            page.mouse.move(*destination, steps=3)
         finally:
             released = True
             page.mouse.up()
@@ -1130,7 +1233,7 @@ def _wait_for_premove(board, view, read_board, read_history, game_active,
                         return board
                     if opponent_seen_at is None:
                         opponent_seen_at = now
-                    elif now - opponent_seen_at >= 0.65:
+                    elif now - opponent_seen_at >= 0.25:
                         return board
                 else:
                     recovered = read_history(pieces)
@@ -1252,10 +1355,12 @@ def wait_for_reply(
                 unknown_since = now
             elif now - unknown_since > 2:
                 if not retry_sync:
-                    raise RuntimeError("Could not verify the opponent's reply from the board or move history.")
+                    raise ChesscomSyncError("Could not verify the opponent's reply from the board or move history.")
                 if not reported:
                     print("Waiting to verify the opponent's reply from the browser.", flush=True)
                     reported = True
+                else:
+                    raise ChesscomSyncError("Chess.com still has an unverified position.")
                 unknown_since = now
         elif previous is not None:
             elapsed = time.monotonic() - submitted
@@ -1282,25 +1387,26 @@ def wait_for_reply(
                         "Check the board in Chrome, then run ./play continue --site chesscom."
                     )
                 if not retry_sync:
-                    raise RuntimeError("Chrome did not confirm Stockfish's move.")
+                    raise ChesscomSyncError("Chrome did not confirm Stockfish's move.")
                 if not reported:
                     print("Waiting for Chrome to confirm the last move.", flush=True)
                     reported = True
         time.sleep(0.10)
-    raise RuntimeError("The browser left the selected board page.")
+    raise MovePreflightMismatch("The browser left the selected board page.")
 
 
-def await_board(page, expected_player=None, check_session=lambda: None):
+def await_board(page, expected_player=None, check_session=lambda: None, *, allow_finished=False):
     """Wait for an active Chess.com game (bot or live player) and sync its state."""
     print("Waiting for an active Chess.com game.", flush=True)
     board = chess.Board()
     unreadable_since = None
     while not page.is_closed() and on_chesscom_game(page.url):
         check_session()
-        if chesscom_game_id(page.url) and result_visible(page) and not active_game_marker(page):
+        finished = result_visible(page)
+        if chesscom_game_id(page.url) and finished and not allow_finished and not active_game_marker(page):
             raise RuntimeError("This Chess.com game has already ended.")
         element = find_chesscom_board(page)
-        if element is not None and active_game_marker(page):
+        if element is not None and (finished or active_game_marker(page)):
             pieces, view = snapshot(element)
             player = not view["flipped"]
             if expected_player is not None and player != expected_player:
@@ -1328,8 +1434,8 @@ def await_board(page, expected_player=None, check_session=lambda: None):
                 raise ChesscomSyncError("Could not match the move history. Leave the board on the latest move.")
         else:
             unreadable_since = None
-        time.sleep(0.20)
-    raise RuntimeError("The Chess.com game tab was closed or navigated away.")
+        time.sleep(0.05)
+    raise MovePreflightMismatch("The Chess.com game tab was closed or navigated away.")
 
 
 # =========================================================================
@@ -1339,11 +1445,14 @@ def await_board(page, expected_player=None, check_session=lambda: None):
 def run_chesscom(
     page, engine, seconds, expected_player=None, human_elo_target=None,
     check_session=lambda: None, retry_sync=False, premove=False, opponent_target=None,
-    search_cap=None, on_premove=None,
+    search_cap=None, on_premove=None, brilliant=False,
 ):
     """Hands-free Stockfish play on Chess.com (/play/computer or /game/<id>)."""
+    if brilliant:
+        premove = False
+
     element, board, initial_view, player = await_board(
-        page, expected_player=expected_player, check_session=check_session
+        page, expected_player=expected_player, check_session=check_session, allow_finished=True,
     )
     game_id = chesscom_game_id(page.url)
     print(f"Stockfish is {'White' if player else 'Black'}.", flush=True)
@@ -1372,10 +1481,12 @@ def run_chesscom(
 
     human_cfg = None
     clock_increment = 0.0
-    if seconds is None:
+    clock_expected = on_chesscom_player_game(page.url)
+    if seconds is None or brilliant:
         tc = read_chesscom_time_control(page, element)
         if tc is not None:
             clock_increment = tc[1]
+            clock_expected = clock_expected or tc[0] > 0
     if human_elo_target is not None:
         tm = TimeManager(human_elo_target)
         tm.prev_in_book = in_opening_book(board)
@@ -1392,12 +1503,16 @@ def run_chesscom(
         check_session()
         return same_chesscom_game(page.url, game_id) and not result_visible(page)
 
+    search_options = {"brilliant": True} if brilliant else {}
+    if brilliant:
+        print("Brilliant mode attached to the Chess.com board.", flush=True)
+
     previous = None
     prepared = None
     while not board.is_game_over():
         check_session()
         if not same_chesscom_game(page.url, game_id):
-            raise RuntimeError("The browser left the selected board page.")
+            raise MovePreflightMismatch("The browser left the selected board page.")
         if game_id is None:
             game_id = chesscom_game_id(page.url)
         if result_visible(page):
@@ -1462,7 +1577,8 @@ def run_chesscom(
             lambda: read_chesscom_clocks(page),
             game_active,
             prepared=prepared, allow_low_strength=retry_sync,
-            clock_increment=clock_increment, search_cap=search_cap,
+            clock_expected=clock_expected, clock_increment=clock_increment, search_cap=search_cap,
+            **search_options,
         )
         prepared = None
         if move is None:
@@ -1540,12 +1656,15 @@ def run_chesscom(
         if reported in {"1-0", "0-1", "1/2-1/2"}:
             result = reported
         elif result_visible(page):
-            clocks = read_chesscom_clocks(page)
-            if player == initial_view["flipped"]:
-                clocks = clocks[::-1]
-            result = timeout_result(board, player, clocks)
+            result = chesscom_banner_result(page, player)
+            if result is None:
+                clocks = read_chesscom_clocks(page)
+                if player == initial_view["flipped"]:
+                    clocks = clocks[::-1]
+                result = timeout_result(board, player, clocks)
     label = player_result(result, player)
-    print(f"Game ended: {label.capitalize() if label else 'see Chrome for the result'}.", flush=True)
+    if label:
+        print(f"Game ended: {label.capitalize()}.", flush=True)
     return result, player, human_elo_target
 
 
@@ -1789,7 +1908,7 @@ def verified_lichess_view(page, board, view, game_id):
     deadline = time.monotonic() + 0.8
     while True:
         if not same_lichess_game(page.url, game_id):
-            raise RuntimeError("The browser left the Lichess game page.")
+            raise MovePreflightMismatch("The browser left the Lichess game page.")
         if lichess_result_visible(page):
             return None
         pieces, latest = lichess_snapshot(page)
@@ -1819,10 +1938,7 @@ def lichess_send_move(page, board, move, view, expected_game_id=None, steps=6, *
         page.mouse.click(*origin)
         page.mouse.click(*destination)
     else:
-        page.mouse.move(*origin)
-        page.mouse.down()
-        page.mouse.move(*destination, steps=steps)
-        page.mouse.up()
+        drag_piece(page, origin, destination, steps)
 
     if move.promotion:
         role_name = chess.piece_name(move.promotion)
@@ -1876,7 +1992,7 @@ def submit_lichess_move(page, board, move, view, game_id, steps, check_session):
     while time.monotonic() < deadline:
         check_session()
         if not same_lichess_game(page.url, game_id):
-            raise RuntimeError("The browser left the Lichess game page.")
+            raise MovePreflightMismatch("The browser left the Lichess game page.")
         ended = lichess_result_visible(page)
         actual, latest = lichess_snapshot(page)
         if ended:
@@ -1935,7 +2051,7 @@ def lichess_wait_for_reply(page, board, initial_view, expected_game_id=None, che
                     "Lichess move history and the visible board did not agree on the opponent's reply."
                 )
         time.sleep(0.05)
-    raise RuntimeError("The browser left the Lichess game page.")
+    raise MovePreflightMismatch("The browser left the Lichess game page.")
 
 
 # =========================================================================
@@ -1949,11 +2065,11 @@ def await_lichess_board(page, player_color=None, check_session=lambda: None):
     while time.monotonic() < deadline:
         check_session()
         if not on_lichess_game(page.url):
-            raise RuntimeError("The browser is not on a Lichess game page.")
+            raise MovePreflightMismatch("The browser is not on a Lichess game page.")
         pieces, view = lichess_snapshot(page)
         if pieces is not None and len(pieces) >= 2:
             break
-        time.sleep(0.3)
+        time.sleep(0.05)
     else:
         raise LichessSyncError("Could not find a Lichess board within 15 seconds.")
 
@@ -1987,7 +2103,8 @@ def await_lichess_board(page, player_color=None, check_session=lambda: None):
 
 
 def run_lichess(page, engine, seconds, player_color=None, human_elo_target=None,
-                check_session=lambda: None, *, premove=False, search_cap=None, on_premove=None):
+                check_session=lambda: None, *, premove=False, search_cap=None, on_premove=None,
+                brilliant=False):
     """Hands-free Stockfish play on a Lichess live game."""
     if lichess_result_visible(page) and lichess_game_result(page, chess.Board()) == ABORTED_ROUND:
         return ABORTED_ROUND, player_color, human_elo_target
@@ -1996,6 +2113,9 @@ def run_lichess(page, engine, seconds, player_color=None, human_elo_target=None,
         player_color = not initial_view["flipped"]
     game_id = lichess_game_id(page.url)
     print(f"Stockfish is {'White' if player_color else 'Black'}.", flush=True)
+    if brilliant:
+        premove = False
+        print("Brilliant mode attached to the Lichess board.", flush=True)
 
     if human_elo_target is AUTO_ELO:
         panel = "bottom" if player_color != initial_view["flipped"] else "top"
@@ -2011,7 +2131,7 @@ def run_lichess(page, engine, seconds, player_color=None, human_elo_target=None,
 
     human_cfg = None
     clock_increment = 0.0
-    if seconds is None:
+    if seconds is None or brilliant:
         tc = read_lichess_time_control(page)
         if tc is not None:
             clock_increment = tc[1]
@@ -2037,10 +2157,11 @@ def run_lichess(page, engine, seconds, player_color=None, human_elo_target=None,
     prepared = None
     opponent_started = None
     opponent_think_seconds = None
+    search_options = {"brilliant": True} if brilliant else {}
     while not board.is_game_over():
         check_session()
         if not same_lichess_game(page.url, game_id):
-            raise RuntimeError("The browser left the Lichess game page.")
+            raise MovePreflightMismatch("The browser left the Lichess game page.")
         if lichess_result_visible(page):
             break
 
@@ -2080,6 +2201,7 @@ def run_lichess(page, engine, seconds, player_color=None, human_elo_target=None,
             prepared=prepared, clock_expected=True, strength_options=strength_options,
             opponent_think_seconds=opponent_think_seconds,
             clock_increment=clock_increment, search_cap=search_cap,
+            **search_options,
         )
         prepared = None
         if move is None:
@@ -2116,7 +2238,8 @@ def run_lichess(page, engine, seconds, player_color=None, human_elo_target=None,
     if result is None and lichess_result_visible(page):
         result = timeout_result(board, player_color, read_lichess_clocks(page, player_color))
     label = player_result(result, player_color)
-    print(f"Game ended: {label.capitalize() if label else 'see Chrome for the result'}.", flush=True)
+    if label:
+        print(f"Game ended: {label.capitalize()}.", flush=True)
     return result, player_color, human_elo_target
 
 
@@ -2149,6 +2272,16 @@ def matches_browser_site(url, site):
     return on_chesscom_game(url) or on_lichess_game(url)
 
 
+def focused_game_tab(pages):
+    for page in pages:
+        try:
+            if page.evaluate("() => document.hasFocus() && !document.hidden") is True:
+                return page
+        except Error:
+            continue
+    return None
+
+
 def select_tab(browser, *, site=None):
     """Select an open game tab on either supported site."""
     pages = [
@@ -2161,9 +2294,15 @@ def select_tab(browser, *, site=None):
         raise RuntimeError(
             "Open a Chess.com or Lichess game in your existing Chrome."
         )
+    focused = focused_game_tab(pages)
+    if focused is not None and (
+        active_lichess_board(focused) if on_lichess_game(focused.url)
+        else find_chesscom_board(focused) is not None and active_game_marker(focused)
+    ):
+        return focused
     active = [
         page for page in pages
-        if (active_lichess_board(page) if on_lichess_game(page.url)
+        if page is not focused and (active_lichess_board(page) if on_lichess_game(page.url)
             else find_chesscom_board(page) is not None and active_game_marker(page))
     ]
     if len(active) == 1:
@@ -2181,7 +2320,7 @@ def _chesscom_bot_play_button(page):
     return None
 
 
-def wait_for_chesscom_confirmation(browser, repeat=False, *, site=None):
+def wait_for_chesscom_confirmation(browser, repeat=False, *, site=None, attach=False):
     """Wait for one eligible Chess.com or Lichess board and confirm it in the terminal."""
     site_name = {"lichess": "Lichess", "chesscom": "Chess.com"}.get(site, "Chess.com or Lichess")
     print(f"Standby. Open a game on {site_name} in Chrome. Press Ctrl-C to stop.", flush=True)
@@ -2193,20 +2332,30 @@ def wait_for_chesscom_confirmation(browser, repeat=False, *, site=None):
             session.send("Browser.getVersion")
             pages = [page for context in browser.contexts for page in context.pages
                      if not page.is_closed() and matches_browser_site(page.url, site)]
+            focused = focused_game_tab(pages) if len(pages) > 1 else None
+            if focused is not None:
+                pages.remove(focused)
+                pages.insert(0, focused)
             active = []
             for page in pages:
                 if on_lichess_game(page.url):
                     if active_lichess_board(page):
                         active.append((page, False))
+                        if page is focused:
+                            break
                     continue
                 if not on_chesscom_game(page.url) or find_chesscom_board(page) is None:
                     continue
                 if active_game_marker(page):
                     active.append((page, False))
-                elif repeat and on_bot_page(page.url) and _chesscom_bot_play_button(page) is not None:
+                    if page is focused:
+                        break
+                elif repeat and not attach and on_bot_page(page.url) and _chesscom_bot_play_button(page) is not None:
                     active.append((page, True))
             if len(active) == 1:
                 (page, ready_to_start), = active
+                if attach:
+                    return page
                 url = page.url
                 try:
                     action = "start the repeat session" if repeat else "play"
@@ -2234,7 +2383,7 @@ def wait_for_chesscom_confirmation(browser, repeat=False, *, site=None):
                                 while time.monotonic() < deadline and on_bot_page(page.url):
                                     if active_game_marker(page):
                                         return page
-                                    time.sleep(0.2)
+                                    time.sleep(0.05)
                                 print("The bot game did not start. Returning to standby.", flush=True)
                                 continue
                 print("That board is no longer ready. Returning to standby.", flush=True)
@@ -2250,7 +2399,7 @@ def wait_for_chesscom_confirmation(browser, repeat=False, *, site=None):
             if notice and notice != last_notice:
                 print(notice, flush=True)
             last_notice = notice
-            time.sleep(0.5)
+            time.sleep(0.10)
     finally:
         if browser.is_connected():
             session.detach()
@@ -2485,7 +2634,7 @@ def run_chesscom_repeat(page, engine, seconds, elo, games, minutes, *, checkpoin
 
     def check_session():
         if page.is_closed() or not eligible(page.url):
-            raise RuntimeError("The repeat session left the selected type of Chess.com game.")
+            raise MovePreflightMismatch("The repeat session left the selected type of Chess.com game.")
 
     def play_game(current_elo):
         nonlocal starting_baseline
@@ -2501,10 +2650,10 @@ def run_chesscom_repeat(page, engine, seconds, elo, games, minutes, *, checkpoin
         if not bot_session:
             options["opponent_target"] = target_for_opponent
         fallback = current_elo if current_elo is AUTO_ELO else max(0, current_elo)
-        result, player, resolved = run_chesscom(
+        result, player, resolved = recover_browser_game(page, lambda: run_chesscom(
             page, engine, seconds, human_elo_target=fallback, check_session=check_session,
             retry_sync=True, **options,
-        )
+        ))
         if starting_baseline is AUTO_ELO:
             starting_baseline = resolved
         if checkpoint is not None:
@@ -2524,24 +2673,7 @@ def run_chesscom_repeat(page, engine, seconds, elo, games, minutes, *, checkpoin
 
 def resume_lichess_round(page, play_game):
     """Re-enter the same round through the normal board verification path."""
-    game_id = lichess_game_id(page.url)
-    for attempt in range(4):
-        try:
-            result = play_game()
-            if result[0] is not None:
-                return result
-            raise LichessSyncError("Lichess has not shown a verifiable result.")
-        except (LichessSyncError, Error) as error:
-            reason = str(error).splitlines()[0]
-            if page.is_closed() or not same_lichess_game(page.url, game_id):
-                raise RuntimeError(f"Lichess recovery lost the selected round. Last error: {reason}") from error
-            if attempt == 3:
-                raise LichessSyncError(f"Lichess recovery exhausted three retries. Last error: {reason}") from error
-            print(f"\aLichess round interrupted: {reason} Rechecking the same game "
-                  f"(attempt {attempt + 1}/3).", file=sys.stderr, flush=True)
-            time.sleep(0.5 * (attempt + 1))
-            if page.is_closed() or not same_lichess_game(page.url, game_id):
-                raise RuntimeError("The selected Lichess round changed during recovery.") from error
+    return recover_browser_game(page, play_game)
 
 
 def on_lichess_lobby(url):
@@ -2675,6 +2807,7 @@ def continue_options(argv):
         prog="./play continue", description="Resume a Chess.com or Lichess browser repeat session."
     )
     parser.add_argument("--site", choices=("chesscom", "lichess"), help="Choose which saved session to resume")
+    parser.add_argument("--eval", action="store_true", help="Show the evaluation bar while the bot plays")
     parser.add_argument("--premove", action=argparse.BooleanOptionalAction, default=True,
                         help="Toggle automatic premoves (enabled by default)")
     parser.add_argument("--seed-pgn", type=Path, help="Rebuild a checkpoint from a newest-first PGN")
@@ -2707,7 +2840,7 @@ def run_lichess_repeat(page, engine, seconds, elo, games, minutes, *, checkpoint
             on_lichess_game(page.url)
             or on_lichess_lobby(page.url)
         ):
-            raise RuntimeError("The repeat session left the Lichess game or lobby.")
+            raise MovePreflightMismatch("The repeat session left the Lichess game or lobby.")
 
     starting_baseline = elo
     if checkpoint is not None and checkpoint.state["baseline"] is not None:
@@ -2861,8 +2994,78 @@ def select_lichess_tab(browser, match_url):
 # Entry points
 # =========================================================================
 
+def select_brilliant_tab(browser, *, site=None):
+    """Prefer the focused game, including when another Chrome window has a board."""
+    pages = [page for context in browser.contexts for page in context.pages
+             if matches_browser_site(page.url, site)]
+    if not pages:
+        name = {"chesscom": "Chess.com", "lichess": "Lichess"}.get(site, "Chess.com or Lichess")
+        raise RuntimeError(f"Open a {name} game in the connected Chrome window.")
+    if len(pages) == 1:
+        return pages[0]
+
+    boards = {"visible": [], "hidden": []}
+    for page in pages:
+        selector = ".cg-wrap cg-board:visible" if on_lichess_game(page.url) else CHESSCOM_BOARD
+        try:
+            state = page.locator(selector).evaluate_all(
+                """boards => !boards.length ? null
+                    : document.hasFocus() && !document.hidden ? 'focused' : document.visibilityState"""
+            )
+        except Error:
+            continue
+        if state == "focused":
+            return page
+        if state in boards:
+            boards[state].append(page)
+    for candidates in boards.values():
+        if candidates:
+            if len(candidates) == 1:
+                return candidates[0]
+            break
+    raise RuntimeError("Several chess game tabs are open. Focus the board you want or use --site.")
+
+
+def brilliant_browser_main(argv):
+    parser = argparse.ArgumentParser(
+        prog="./play brilliant",
+        description="Play for sound sacrifices in a Chess.com or Lichess game.",
+        epilog="For terminal play and local options, run ./play brilliant --local --help.",
+    )
+    parser.add_argument("--seconds", type=positive_seconds, default=2.0,
+                        help="Maximum search time per move (default: 2 seconds)")
+    parser.add_argument("--site", choices=("chesscom", "lichess"),
+                        help="Use only game tabs on the selected site")
+    parser.add_argument("--eval", action="store_true", help="Show the evaluation bar while the bot plays")
+    args = parser.parse_args(argv)
+    try:
+        endpoint = chrome_endpoint()
+        with ExitStack() as stack:
+            playwright = stack.enter_context(sync_playwright())
+            print("Connecting to Chrome. If Chrome asks to allow debugging, click Allow.", flush=True)
+            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=60_000, no_defaults=True)
+            print("Chrome connected. Looking for a Chess.com or Lichess board.", flush=True)
+            page = select_brilliant_tab(browser, site=args.site)
+            if args.eval:
+                from stockfish_player.browser_overlay import alongside_game
+                stack.enter_context(alongside_game(endpoint, page))
+            run_game = run_lichess if on_lichess_game(page.url) else run_chesscom
+            with chess.engine.SimpleEngine.popen_uci(stockfish_path()) as engine:
+                engine.configure({"Threads": 4, "Hash": 256, "Skill Level": 20,
+                                  "UCI_LimitStrength": False})
+                recover_browser_game(page, lambda: run_game(page, engine, args.seconds, brilliant=True))
+    except KeyboardInterrupt:
+        print("\nStopped.", flush=True)
+    except (Error, OSError, RuntimeError, chess.engine.EngineError) as error:
+        print(f"Stopped: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
+    if argv and argv[0] == "brilliant":
+        return brilliant_browser_main(argv[1:])
     continuing = bool(argv and argv[0] == "continue")
     if continuing:
         recovery = continue_options(argv[1:])
@@ -2871,15 +3074,18 @@ def main():
     parser = argparse.ArgumentParser(
         prog=f"./play {mode}" if mode else "./play",
         description=__doc__,
-        epilog=("Commands: perfect, local, assist, demo, once, repeat, continue, extract."
+        epilog=("Commands: perfect, brilliant, local, assist, demo, once, repeat, continue, overlay, eval, extract."
                 if not mode else None),
     )
     parser.add_argument("--premove", action=argparse.BooleanOptionalAction, default=None,
                         help="Toggle automatic browser premoves (enabled by default)")
     parser.add_argument("--site", choices=("chesscom", "lichess"),
                         help="Use only game tabs on the selected site")
+    parser.add_argument("--eval", action="store_true", help="Show the evaluation bar while the bot plays")
     if mode:
         parser.set_defaults(seconds=1.0)
+        parser.add_argument("--attach", action="store_true",
+                            help="Start immediately when an active browser game is detected")
         parser.add_argument("human", nargs="?", default=AUTO_ELO, type=human_elo,
                             metavar="ELO", help="Target Elo. Defaults to the detected account rating.")
         parser.add_argument("--lichess", action="store_true", help="Use a labeled Lichess BOT account")
@@ -2905,6 +3111,7 @@ def main():
         parser.add_argument("--color", choices=["white", "black"],
                             help="Your color in --private mode (required with --private)")
     args = parser.parse_args(argv)
+    show_eval = recovery.eval if continuing else args.eval
     search_options = {}
     if not mode:
         if args.perfect:
@@ -2917,6 +3124,10 @@ def main():
             args.seconds = args.seconds or 1.0
 
     if mode and args.lichess:
+        if args.attach:
+            parser.error("--attach requires browser play.")
+        if args.eval:
+            parser.error("--eval requires browser play.")
         if args.site:
             parser.error("--site selects browser tabs. Use --lichess by itself for the BOT API.")
         if args.premove is not None:
@@ -2982,7 +3193,7 @@ def main():
             playwright = stack.enter_context(sync_playwright())
             print("Connecting to Chrome. If Chrome asks to allow debugging, click Allow.",
                   flush=True)
-            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=60_000)
+            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=60_000, no_defaults=True)
             if continuing:
                 page = checkpoint.select_page(browser)
             elif args.private:
@@ -2990,11 +3201,16 @@ def main():
                 page = select(browser, args.private)
             elif mode:
                 selection = {"site": args.site} if args.site else {}
+                if args.attach:
+                    selection["attach"] = True
                 page = wait_for_chesscom_confirmation(browser, repeat=mode == "repeat", **selection)
                 if page is None:
                     return 0
             else:
                 page = select_tab(browser, site=args.site)
+            if show_eval:
+                from stockfish_player.browser_overlay import alongside_game
+                stack.enter_context(alongside_game(endpoint, page))
             lichess = checkpoint.site == "lichess" if continuing else on_lichess_game(page.url)
             player_color = (args.color == "white") if args.private else None
             with chess.engine.SimpleEngine.popen_uci(stockfish_path()) as engine:
@@ -3015,20 +3231,20 @@ def main():
                     repeat(page, engine, saved["seconds"], elo, saved["games"], None,
                            checkpoint=checkpoint, premove=premove)
                 elif lichess:
-                    run_lichess(
+                    recover_browser_game(page, lambda: run_lichess(
                         page, engine, args.seconds, player_color,
                         human_elo_target=args.human,
                         premove=args.premove is not False,
                         **search_options,
-                    )
+                    ))
                 else:
-                    run_chesscom(
+                    recover_browser_game(page, lambda: run_chesscom(
                         page, engine, args.seconds,
                         expected_player=player_color if args.private else None,
                         human_elo_target=args.human,
                         premove=args.premove is not False,
                         **search_options,
-                    )
+                    ))
     except KeyboardInterrupt:
         print("\nStopped.", flush=True)
     except (Error, OSError, RuntimeError, chess.engine.EngineError) as error:

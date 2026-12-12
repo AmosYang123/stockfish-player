@@ -272,6 +272,25 @@ class TestTabSelection:
         confirm.assert_called_once()
         assert "111111" in confirm.call_args.args[0]
 
+    def test_attach_skips_confirmation_and_probes_focused_board_first(self, monkeypatch):
+        browser, pages = self._browser_with_urls([
+            "https://www.chess.com/game/111111",
+            "https://www.chess.com/game/222222",
+        ])
+        for page in pages:
+            page.is_closed.return_value = False
+        pages[0].evaluate.return_value = False
+        pages[1].evaluate.return_value = True
+        board = MagicMock(return_value=object())
+        monkeypatch.setattr(browser_play, "find_chesscom_board", board)
+        monkeypatch.setattr(browser_play, "active_game_marker", lambda _: True)
+        confirm = MagicMock()
+        monkeypatch.setattr("builtins.input", confirm)
+
+        assert browser_play.wait_for_chesscom_confirmation(browser, attach=True) is pages[1]
+        board.assert_called_once_with(pages[1])
+        confirm.assert_not_called()
+
     def test_standby_requests_new_confirmation_if_game_changes(self, monkeypatch):
         browser, pages = self._browser_with_urls(["https://www.chess.com/game/111111"])
         page, = pages
@@ -1469,7 +1488,7 @@ def test_continue_after_matchmaking_interruption(
     play.assert_called_once_with(1635)
 
 
-@pytest.mark.parametrize("path", ["played", "dropped", "different_reply", "history", "unsafe"])
+@pytest.mark.parametrize("path", ["played", "dropped", "drag_error", "different_reply", "history", "unsafe"])
 def test_verified_premove_reconciles_browser_moves(path, monkeypatch):
     board = replay(["Nc3", "e5"])
     expected = board.parse_san("d4")
@@ -1486,6 +1505,7 @@ def test_verified_premove_reconciles_browser_moves(path, monkeypatch):
     snapshots = {
         "played": [after_premove],
         "dropped": [after_reply, after_reply],
+        "drag_error": [after_reply, after_reply],
         "different_reply": [different],
         "history": [later],
         "unsafe": [],
@@ -1496,6 +1516,8 @@ def test_verified_premove_reconciles_browser_moves(path, monkeypatch):
     if path == "unsafe":
         response = after_reply.parse_san("Nf6")
     page = MagicMock()
+    if path == "drag_error":
+        page.mouse.move.side_effect = [None, browser_play.Error("Board rerendered during drag")]
     monkeypatch.setattr(browser_play.time, "sleep", lambda _: None)
     monkeypatch.setattr(browser_play.time, "monotonic", MagicMock(side_effect=[0, 0.7]))
     updated = browser_play.play_verified_premove(
@@ -1505,6 +1527,29 @@ def test_verified_premove_reconciles_browser_moves(path, monkeypatch):
     target = {"played": after_premove, "history": later}.get(path, board)
     assert updated.move_stack == target.move_stack
     assert page.mouse.up.call_count == (0 if path == "unsafe" else 1)
+
+
+@pytest.mark.parametrize("navigate", [False, True])
+def test_browser_recovery_retries_only_the_same_game(monkeypatch, navigate):
+    page = MagicMock(url="https://www.chess.com/game/live/123")
+    page.is_closed.return_value = False
+    error = browser_play.ChesscomSyncError("Unconfirmed move")
+    play = MagicMock(side_effect=[error] * 6 + [(None, chess.WHITE, None), ("1-0", chess.WHITE, None)])
+    pauses = 0
+
+    def settle(_):
+        nonlocal pauses
+        pauses += 1
+        if navigate:
+            if pauses == 1:
+                page.url = "https://www.chess.com/game/live/456"
+            elif pauses == 2:
+                play.assert_called_once()
+                page.url = "https://www.chess.com/game/live/123"
+
+    monkeypatch.setattr(browser_play.time, "sleep", settle)
+    assert browser_play.recover_browser_game(page, play) == ("1-0", chess.WHITE, None)
+    assert play.call_count == 8
 
 
 @pytest.mark.parametrize("site", ["chesscom", "lichess"])
@@ -1976,15 +2021,15 @@ def test_lichess_recovery_keeps_round_count_elo_and_original_deadline(monkeypatc
     assert "Time limit reached" in captured.out
 
 
-def test_lichess_recovery_stops_if_chrome_changes_round(monkeypatch):
+def test_lichess_recovery_still_exits_if_the_original_tab_closes(monkeypatch):
     page = MagicMock(url="https://lichess.org/game/Qa7FJNk2AbCd")
     page.is_closed.return_value = False
     play = MagicMock(side_effect=browser_play.LichessSyncError("Board became unreadable."))
     monkeypatch.setattr(browser_play.time, "sleep", lambda _: setattr(
-        page, "url", "https://lichess.org/game/NextGameAbCd"
+        page.is_closed, "return_value", True
     ))
 
-    with pytest.raises(RuntimeError, match="round changed during recovery"):
+    with pytest.raises(browser_play.LichessSyncError, match="Board became unreadable"):
         browser_play.resume_lichess_round(page, play)
     play.assert_called_once()
 
@@ -2085,7 +2130,8 @@ def test_lichess_repeat_rates_each_opponent_and_carries_session_adjustment(monke
     assert all(call.args == (".ruser-top rating",) for call in page.locator.call_args_list)
 
 
-@pytest.mark.parametrize("clock, cap, expected", [(60, None, 59.55), (0.2, None, 0.1), (60, 3, 3)])
+@pytest.mark.parametrize("clock, cap, expected", [(60, None, 59.55), (0.2, None, 0.08),
+                                                (3, None, 0.08), (60, 3, 3)])
 def test_perfect_search_uses_live_clocks_without_reaction_delay(monkeypatch, clock, cap, expected):
     board = replay(["e4"])
     engine = MagicMock()

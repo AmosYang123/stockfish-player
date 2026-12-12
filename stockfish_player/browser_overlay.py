@@ -6,14 +6,15 @@ import math
 import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from queue import SimpleQueue
-from threading import Event
+from queue import Empty, SimpleQueue
+from threading import Event, Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 from urllib.parse import urldefrag, urlsplit
 
 import chess
@@ -27,6 +28,7 @@ from stockfish_player.browser_play import (
     active_game_marker,
     active_lichess_board,
     center,
+    CHESSCOM_BOARD,
     chesscom_game_id,
     lichess_center,
     lichess_game_id,
@@ -40,6 +42,7 @@ from stockfish_player.browser_play import (
     chrome_endpoint,
     read_chesscom_time_control,
     read_lichess_time_control,
+    recover_browser_game,
     extract_chesscom_dom_moves,
     find_chesscom_board,
     lichess_move_list,
@@ -68,20 +71,27 @@ def site_for(url):
 
 
 def active_page(browser):
-    visible = []
+    candidates = {"visible": [], "hidden": []}
     for context in browser.contexts:
         for page in context.pages:
+            site = site_for(page.url)
+            if site is None:
+                continue
+            selector = CHESSCOM_BOARD if site == "chesscom" else ".cg-wrap cg-board:visible"
             with suppress(Error):
-                state = page.evaluate("""() =>
-                    document.visibilityState === 'visible' && document.hasFocus()
-                        ? 'focused' : document.visibilityState
+                state = page.locator(selector).evaluate_all("""boards => {
+                    if (!boards.length) return null;
+                    if (document.hasFocus()) return 'focused';
+                    return document.visibilityState;
+                }
                 """)
                 if state == "focused":
-                    return page if site_for(page.url) else None
-                if state == "visible":
-                    visible.append(page)
-    if len(visible) == 1 and site_for(visible[0].url):
-        return visible[0]
+                    return page
+                if state in candidates:
+                    candidates[state].append(page)
+    for pages in candidates.values():
+        if pages:
+            return pages[0] if len(pages) == 1 else None
     return None
 
 
@@ -207,6 +217,7 @@ def analyze(engine, board, seconds, elo, canceled, publish=None, compact=False, 
         infos = complete or search.multipv
 
     result = analysis_payload(board, infos, complete=complete is not None)
+    result["settled"] = True
     if publish:
         publish(result.copy())
     if canceled.is_set():
@@ -260,11 +271,21 @@ def predict_opponent(board, infos, rating, clock_pressure):
         candidates.append((score + cues * salience, pv))
     if not candidates:
         return None
-    _, pv = max(candidates, key=lambda candidate: candidate[0])
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    best, pv = candidates[0]
+    confidence = "low"
+    if board.legal_moves.count() == 1:
+        confidence = "high"
+    elif len(candidates) > 1:
+        gap = best - candidates[1][0]
+        if gap >= 90:
+            confidence = "high"
+        elif gap >= 35:
+            confidence = "medium"
     after = board.copy(stack=False)
     after.push(pv[0])
     response = pv[1].uci() if len(pv) > 1 and pv[1] in after.legal_moves else None
-    return {"move": pv[0].uci(), "response": response}
+    return {"move": pv[0].uci(), "response": response, "confidence": confidence}
 
 
 def analysis_payload(board, infos, complete):
@@ -377,7 +398,7 @@ def clear_overlay_premove(page, site, original, response):
         page.mouse.click(*geometry(view, square))
 
 
-def take_over(session, engine, stop, update_overlay=lambda: None):
+def take_over(session, engine, stop, update_overlay=lambda: None, *, terminal_action=lambda: None):
     page, site, player = session.page, session.site, session.player
     pinned_url = urldefrag(page.url).url
     queued = (None, None)
@@ -388,13 +409,22 @@ def take_over(session, engine, stop, update_overlay=lambda: None):
         nonlocal queued
         queued = board, move
 
-    def check_session():
-        nonlocal next_update
-        if stop.is_set() or page.is_closed() or urldefrag(page.url).url != pinned_url:
+    def check_cancel():
+        if stop.is_set() or terminal_action() == "stop" or page.is_closed():
             raise TakeoverStopped
-        stopped = page.evaluate(f"() => {PAGE_API}?.takeoverStopped()")
+        try:
+            stopped = page.evaluate(f"() => {PAGE_API}?.takeoverStopped()")
+        except Error:
+            return None
         if stopped is True:
             raise TakeoverStopped
+        return stopped
+
+    def check_session():
+        nonlocal next_update
+        stopped = check_cancel()
+        if urldefrag(page.url).url != pinned_url:
+            raise MovePreflightMismatch("Chrome left the selected game.")
         now = monotonic()
         if stopped is None or now >= next_update:
             next_update = now + 0.10
@@ -409,32 +439,24 @@ def take_over(session, engine, stop, update_overlay=lambda: None):
                 clear_overlay_premove(page, site, *queued)
         queued = (None, None)
 
-    retries = 0
     try:
         while True:
             target = session.elo
             seconds = None if target is None else 1.0
             options = dict(human_elo_target=target, check_session=check_session,
                            premove=target is not None, on_premove=on_premove)
-            started = monotonic()
-            try:
+            def play():
                 check_session()
                 if site == "chesscom":
-                    run_chesscom(page, engine, seconds, expected_player=player, **options)
-                else:
-                    run_lichess(page, engine, seconds, player_color=player, **options)
+                    return run_chesscom(page, engine, seconds, expected_player=player, **options)
+                return run_lichess(page, engine, seconds, player_color=player, **options)
+
+            try:
+                recover_browser_game(page, play, before_retry=clear_premove,
+                                     check_cancel=check_cancel)
                 return "Takeover ended", False
             except TakeoverStrengthChanged:
                 clear_premove()
-            except (Error, ChesscomSyncError, LichessSyncError, MovePreflightMismatch) as error:
-                if monotonic() - started >= 15:
-                    retries = 0
-                if retries >= 2 or page.is_closed():
-                    raise
-                retries += 1
-                clear_premove()
-                print(f"Takeover resyncing with the same game: {error}", flush=True)
-                stop.wait(0.20)
     except TakeoverStopped:
         return "Manual control", False
     except (Error, RuntimeError, chess.engine.EngineError) as error:
@@ -443,7 +465,8 @@ def take_over(session, engine, stop, update_overlay=lambda: None):
         clear_premove()
 
 
-def overlay_updates(browser, engine, worker, args, stop):
+def overlay_updates(browser, engine, worker, args, stop, *, game_page=None,
+                    terminal_action=None):
     """Render one overlay update per resume and yield any takeover request."""
     page = None
     key = None
@@ -458,10 +481,13 @@ def overlay_updates(browser, engine, worker, args, stop):
     needs_search = False
     takeover_message = ""
     takeover_failed = False
-    takeover_requested = False
+    takeover_pending = None
     takeover = None
     request = None
     clock_control = None
+    attached_page = None
+    discovery_session = None
+    eval_only = getattr(args, "eval_only", False)
     settings = {"source": args.elo_source, "manual": args.elo or 1600, "hidden": False,
                 "showEval": True, "showMoves": True, "showThreats": True}
     if args.elo is not None:
@@ -476,37 +502,56 @@ def overlay_updates(browser, engine, worker, args, stop):
                 takeover = None
                 with suppress(Error):
                     page.evaluate(f"() => {PAGE_API}?.setTakeover(false)")
-            active = takeover.page if takeover is not None else active_page(browser)
+            if game_page is not None and game_page.is_closed():
+                break
+            active = takeover.page if takeover is not None else game_page
+            if active is None:
+                active = active_page(browser)
             if active != page:
                 remove_overlay(page)
                 page = active
+                attached_page = None
                 key = None
                 last_board = None
                 scope = None
-                takeover_requested = False
+                takeover_pending = None
                 takeover_message = ""
                 result = None
                 canceled.set()
             if page is None:
-                stop.wait(0.12)
+                # Pump Playwright's tab events even when no page is selected.
+                try:
+                    if discovery_session is None:
+                        discovery_session = browser.new_browser_cdp_session()
+                    discovery_session.send("Browser.getVersion")
+                except Error:
+                    discovery_session = None
+                stop.wait(0.05)
                 continue
 
             try:
                 site = site_for(page.url)
                 if site is None:
+                    stop.wait(0.12)
                     continue
                 controls = read_overlay_controls(page, takeover is not None)
-                if controls.get("settings"):
+                if not eval_only and controls.get("settings"):
                     settings = controls["settings"]
-                action = controls.get("action")
+                action = None if eval_only else controls.get("action")
+                if terminal_action is not None and takeover is None:
+                    action = terminal_action()
                 if action == "start":
-                    takeover_requested = True
+                    takeover_pending = (urldefrag(page.url).url, monotonic() + 1.5)
                     takeover_message = ""
                 elif action == "stop":
-                    takeover_requested = False
+                    takeover_pending = None
                     needs_search = result is None
 
                 board, view, metadata = read_position(page, site)
+                if view is not None and attached_page != page:
+                    attached_page = page
+                    name = "Chess.com" if site == "chesscom" else "Lichess"
+                    print(f"Overlay attached to the {name} board.", flush=True)
                 # Lichess Analysis changes the URL fragment when moving through plies.
                 board_scope = (urldefrag(page.url).url, metadata.get("generation"))
                 if board_scope != scope or view is None or metadata.get("variant") not in (
@@ -522,7 +567,9 @@ def overlay_updates(browser, engine, worker, args, stop):
                 board = last_board
                 ratings = metadata.get("ratings", {})
                 source = settings["source"]
-                elo = settings["manual"] if source == "manual" else ratings.get(source)
+                elo = None if eval_only else (
+                    settings["manual"] if source == "manual" else ratings.get(source)
+                )
                 if takeover is not None and (source == "off" or elo is not None):
                     takeover.elo = None if source == "off" else min(3000, max(400, elo))
                 remaining = parse_clock_text(metadata.get("remaining"))
@@ -537,11 +584,12 @@ def overlay_updates(browser, engine, worker, args, stop):
                     reader = read_chesscom_time_control if site == "chesscom" else read_lichess_time_control
                     clock_control = reader(page) or ()
                 live_route = on_chesscom_game(page.url) if site == "chesscom" else on_lichess_game(page.url)
-                offered = bool(live_route and view and board and board.legal_moves)
+                offered = bool((not eval_only or terminal_action is not None)
+                               and live_route and view and board and board.legal_moves)
                 if site == "lichess":
                     offered = offered and bool(metadata.get("playerControls"))
                 position_key = [*scope, board.fen()] if board else None
-                can_play = bool(verified and offered and color in ("white", "black")
+                can_play = bool(not eval_only and verified and offered and color in ("white", "black")
                                 and board.turn == player and takeover is None)
                 choice = controls.get("move")
                 if (choice and can_play and settings["showMoves"] and not settings["hidden"]
@@ -564,24 +612,30 @@ def overlay_updates(browser, engine, worker, args, stop):
                             else:
                                 takeover_message, takeover_failed = "", False
                                 continue
-                if takeover_requested:
-                    eligible = verified and offered and (
+                if takeover_pending is not None:
+                    requested_url, deadline = takeover_pending
+                    same_game = urldefrag(page.url).url == requested_url
+                    eligible = same_game and verified and offered and (
                         active_game_marker(page) if site == "chesscom" else active_lichess_board(page)
                     )
                     if eligible and (source == "off" or elo is not None):
                         page.evaluate(f"() => {PAGE_API}.setTakeover(true)")
                         target = None if source == "off" else min(3000, max(400, elo))
                         takeover = request = Takeover(page, site, player, target)
-                    else:
+                        takeover_pending = None
+                        continue
+                    if eligible or not same_game or monotonic() >= deadline:
                         takeover_message = ("Selected rating is unavailable" if eligible
                                             else "Open an active game at its latest move")
                         takeover_failed = True
                         page.evaluate(f"() => {PAGE_API}.setTakeover(false)")
                         key = None
-                    takeover_requested = False
-                    continue
+                        if terminal_action is not None:
+                            print(takeover_message, flush=True)
+                        takeover_pending = None
                 compact = remaining is not None and remaining <= 10
-                opponent_turn = bool(offered and color in ("white", "black") and board.turn != player)
+                opponent_turn = bool(not eval_only and offered and color in ("white", "black")
+                                     and board.turn != player)
                 opponent = None
                 if opponent_turn:
                     opponent_color = chess.COLOR_NAMES[board.turn]
@@ -619,12 +673,16 @@ def overlay_updates(browser, engine, worker, args, stop):
                         status = "" if result["lines"] else "No analysis returned"
 
                 terminal_share = None
-                if board is not None and not board.legal_moves:
+                if verified and not board.legal_moves:
                     terminal_share = (0 if board.turn else 100) if board.is_checkmate() else 50
+                bar_result = None
+                if verified and identity is not None and result and result.get("settled"):
+                    bar_result = {"share": result["whiteShare"], "score": result["score"]}
                 page.evaluate(f"payload => {PAGE_API}.render(payload)", {
                     "settings": settings, "ratings": ratings, "elo": elo, "view": view,
-                    "sample": metadata.get("sample"),
+                    "sample": metadata.get("sample"), "evalOnly": eval_only,
                     "terminalShare": terminal_share, "compact": compact,
+                    "barGame": board_scope[0], "barResult": bar_result,
                     "clock": remaining, "opponentClock": opponent_time,
                     "increment": clock_control[1] if clock_control else None,
                     "running": metadata.get("running") or (
@@ -636,7 +694,7 @@ def overlay_updates(browser, engine, worker, args, stop):
                     "takeoverFailed": takeover_failed,
                     "status": status, "result": result if identity is not None else None,
                 })
-                if (not takeover_requested and future is None and needs_search and identity is not None
+                if (future is None and needs_search and identity is not None
                         and board.legal_moves):
                     canceled = Event()
                     if compact:
@@ -646,11 +704,18 @@ def overlay_updates(browser, engine, worker, args, stop):
                         budget = min(args.seconds, remaining * 0.08 + increment * 0.5)
                     else:
                         budget = args.seconds
-                    future = worker.submit(analyze, engine, board, budget, elo, canceled, updates.put, compact, opponent)
+                    future = worker.submit(analyze, engine, board, budget, elo, canceled, updates.put,
+                                           compact or eval_only, opponent)
                     needs_search = False
 
                 if takeover is None:
-                    page.evaluate(f"() => {PAGE_API}.waitForChange(20)")
+                    waited = page.evaluate(f"""async () => {{
+                        if (document.hidden) return false;
+                        await {PAGE_API}.waitForChange(20);
+                        return true;
+                    }}""")
+                    if not waited:
+                        stop.wait(0.12)
             except Error:
                 canceled.set()
                 key = None
@@ -659,13 +724,17 @@ def overlay_updates(browser, engine, worker, args, stop):
                     sleep(0.1)
     finally:
         canceled.set()
+        if discovery_session is not None:
+            with suppress(Error):
+                discovery_session.detach()
         remove_overlay(page)
 
 
-def run_overlay(browser, engine, worker, args, stop=None):
+def run_overlay(browser, engine, worker, args, stop=None, *, terminal_action=None):
     if stop is None:
         stop = Event()
-    with closing(overlay_updates(browser, engine, worker, args, stop)) as updates:
+    with closing(overlay_updates(browser, engine, worker, args, stop,
+                                 terminal_action=terminal_action)) as updates:
         outcome = None
         while True:
             try:
@@ -680,17 +749,120 @@ def run_overlay(browser, engine, worker, args, stop=None):
                     playing_engine.configure({"Threads": 4, "Hash": 256, "Skill Level": 20,
                                               "UCI_LimitStrength": False})
                     outcome = take_over(request, playing_engine, stop,
-                                        update_overlay=lambda: next(updates, None))
+                                        update_overlay=lambda: next(updates, None),
+                                        terminal_action=terminal_action or (lambda: None))
             except (OSError, chess.engine.EngineError) as error:
                 outcome = str(error), True
+            if terminal_action is not None:
+                print(outcome[0], flush=True)
+
+
+def read_terminal_actions():
+    actions = SimpleQueue()
+
+    def read():
+        commands = {b"bot": "start", b"manual": "stop"}
+        try:
+            # Unbuffered input lets Ctrl+C exit even if the reader is waiting for Enter.
+            with open(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as stream:
+                for line in stream:
+                    command = commands.get(line.strip().lower())
+                    if command:
+                        actions.put(command)
+                    elif line.strip():
+                        print("Type bot to hand over control or manual to take it back.", flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def poll():
+        action = None
+        while True:
+            try:
+                action = actions.get_nowait()
+            except Empty:
+                return action
+
+    Thread(target=read, name="evaluation-commands", daemon=True).start()
+    return poll
+
+
+def page_target_id(page):
+    session = page.context.new_cdp_session(page)
+    try:
+        return session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+    finally:
+        with suppress(Error):
+            session.detach()
+
+
+@contextmanager
+def alongside_game(endpoint, page):
+    """Run a read-only bar on the bot's tab using a separate Playwright connection."""
+    try:
+        target_id = page_target_id(page)
+    except Error as error:
+        print(f"Evaluation bar: {error}", file=sys.stderr)
+        yield
+        return
+    stop = Event()
+
+    def show_bar():
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.connect_over_cdp(
+                    endpoint, timeout=5000, no_defaults=True,
+                )
+                for context in browser.contexts:
+                    for candidate in context.pages:
+                        if stop.is_set():
+                            return
+                        try:
+                            candidate_id = page_target_id(candidate)
+                        except Error:
+                            continue
+                        if candidate_id == target_id:
+                            display(browser, candidate)
+                            return
+                if not stop.is_set():
+                    print("Evaluation bar: could not find the bot's tab.", file=sys.stderr)
+        except (Error, OSError, RuntimeError, chess.engine.EngineError) as error:
+            if not stop.is_set():
+                print(f"Evaluation bar: {error}", file=sys.stderr)
+
+    def display(browser, game_page):
+        args = SimpleNamespace(elo_source="off", elo=None, seconds=0.6, eval_only=True)
+        with chess.engine.SimpleEngine.popen_uci(stockfish_path()) as engine:
+            engine.configure({"Threads": 1, "Hash": 32})
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with closing(overlay_updates(browser, engine, worker, args, stop,
+                                             game_page=game_page)) as updates:
+                    for _ in updates:
+                        pass
+
+    thread = Thread(target=show_bar, name="evaluation-bar")
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="./play overlay", description=__doc__)
-    elo = parser.add_mutually_exclusive_group()
-    elo.add_argument("--elo", type=human_elo, help="Target Elo for the yellow arrow (400–3000)")
-    elo.add_argument("--elo-source", choices=("white", "black", "off"), default="off",
-                     help="Read a player's displayed rating, or start with yellow hidden")
+    eval_only = "--eval-only" in sys.argv[1:]
+    parser = argparse.ArgumentParser(
+        prog="./play eval" if eval_only else "./play overlay",
+        description="Show the evaluation bar. Type bot or manual to switch who plays."
+        if eval_only else __doc__,
+    )
+    parser.add_argument("--eval-only", action="store_true", help=argparse.SUPPRESS)
+    if eval_only:
+        parser.set_defaults(elo=None, elo_source="off")
+    else:
+        elo = parser.add_mutually_exclusive_group()
+        elo.add_argument("--elo", type=human_elo, help="Target Elo for the yellow arrow (400–3000)")
+        elo.add_argument("--elo-source", choices=("white", "black", "off"), default="off",
+                         help="Read a player's displayed rating, or start with yellow hidden")
     parser.add_argument("--seconds", type=positive_seconds, default=0.6,
                         help="Full-strength search time per position (default: 0.6)")
     args = parser.parse_args()
@@ -707,11 +879,18 @@ def main():
                 endpoint, timeout=60_000, no_defaults=True,
             )
             with chess.engine.SimpleEngine.popen_uci(stockfish_path()) as engine:
-                engine.configure({"Threads": 4, "Hash": 256, "Skill Level": 20,
+                engine.configure({"Threads": 1, "Hash": 64, "Skill Level": 20,
                                   "UCI_LimitStrength": False})
                 with ThreadPoolExecutor(max_workers=1) as worker:
-                    print("Overlay running. Open a board in Chrome. Press Ctrl-C to stop.", flush=True)
-                    run_overlay(browser, engine, worker, args, stop)
+                    print("Chrome connected. Looking for a Chess.com or Lichess board. "
+                          "If several are open, focus the one you want. Press Ctrl-C to stop.",
+                          flush=True)
+                    terminal_action = None
+                    if eval_only:
+                        print("Play manually, or type bot and press Enter to hand over control. "
+                              "Type manual to take it back.", flush=True)
+                        terminal_action = read_terminal_actions()
+                    run_overlay(browser, engine, worker, args, stop, terminal_action=terminal_action)
     except (Error, RuntimeError, OSError, chess.engine.EngineError) as error:
         print(f"Overlay: {error}", file=sys.stderr)
         return 1

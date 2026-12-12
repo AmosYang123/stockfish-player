@@ -2,11 +2,19 @@
   const lichess = location.hostname.replace(/^www\./, '') === 'lichess.org';
   const greens = ['#527d2c', '#83a94d', '#acc875'];
   const yellow = '#f4c451';
+  const responseArrows = {
+    low: {color: '#e8d4ff', width: 13, opacity: .8},
+    medium: {color: '#bc91ee', width: 19, opacity: .9},
+    high: {color: '#8748c4', width: 28, opacity: 1},
+  };
   let host;
   let panel;
   let canvas;
   let bar;
   let barFill;
+  let barScore;
+  let barGame;
+  let barSeenAt;
   let toggle;
   let source;
   let manual;
@@ -202,13 +210,19 @@
       <style>
         [hidden] { display: none !important; }
         canvas { position: absolute; pointer-events: none; }
-        #eval-bar { position: absolute; width: 12px; overflow: hidden; pointer-events: none;
-          background: #292722; border-radius: 4px; box-shadow: 0 0 0 1px #151411cf;
-          transition: opacity 180ms ease; }
-        #eval-fill { position: absolute; inset: 0; height: 100%; background: #f4f0e5;
-          transform: scaleY(.5); transform-origin: bottom; transition: transform 420ms cubic-bezier(.22,1,.36,1); }
+        #eval-bar { position: absolute; width: 14px; pointer-events: none; }
+        #eval-track { position: absolute; inset: 0; overflow: hidden; border-radius: 4px;
+          background: #292722; box-shadow: 0 0 0 1px #151411cf; }
+        #eval-track::after { content: ''; position: absolute; top: 50%; left: 0; right: 0;
+          height: 1px; background: #89857b; }
+        #eval-fill { position: absolute; inset: 0; background: #f4f0e5;
+          transform: scaleY(.5); transform-origin: bottom; transition: transform 300ms ease-out; }
         #eval-bar[data-flipped="true"] #eval-fill { transform-origin: top; }
-        #eval-bar[data-pending="true"] { opacity: .55; }
+        #eval-score { position: absolute; bottom: 3px; width: 46px; text-align: center;
+          box-sizing: border-box; padding: 2px 0; border: 1px solid #8e897c; border-radius: 4px;
+          background: #24231f; color: #f5f1e7; font: 700 11px/1.2 system-ui, sans-serif;
+          font-variant-numeric: tabular-nums; }
+        #eval-bar[data-pending="true"] #eval-score { border-style: dashed; }
         section { --ink: #24231f; --surface: #302e29; --line: #45423a; --text: #f5f1e7;
           --muted: #c7c0af; --accent: #b9d38c; position: absolute;
           width: min(224px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto;
@@ -269,7 +283,10 @@
         @media (prefers-reduced-motion: reduce) { #eval-bar, #eval-fill, button { transition: none; } }
       </style>
       <canvas aria-hidden="true" hidden></canvas>
-      <div id="eval-bar" role="img" aria-label="Evaluation bar" hidden><div id="eval-fill"></div></div>
+      <div id="eval-bar" role="img" aria-label="Evaluation pending" hidden>
+        <div id="eval-track"><div id="eval-fill"></div></div>
+        <div id="eval-score" aria-hidden="true">…</div>
+      </div>
       <section aria-label="Stockfish overlay" hidden>
         <header><strong>Stockfish</strong><div>
           <button id="expand-panel" type="button" aria-controls="details" hidden>Expand</button>
@@ -309,6 +326,7 @@
     canvas = shadow.querySelector('canvas');
     bar = shadow.querySelector('#eval-bar');
     barFill = shadow.querySelector('#eval-fill');
+    barScore = shadow.querySelector('#eval-score');
     panel = shadow.querySelector('section');
     toggle = shadow.querySelector('#hide-overlay');
     expandPanel = shadow.querySelector('#expand-panel');
@@ -420,7 +438,7 @@
     rows.append(row);
   }
 
-  function arrow(ctx, uci, flipped, color, width, inset = false) {
+  function arrow(ctx, uci, flipped, color, width, inset = false, outline = null) {
     function square(file, rank) {
       const col = file.charCodeAt(0) - 97;
       const row = Number(rank) - 1;
@@ -479,6 +497,12 @@
     if (elbow) ctx.lineTo(...offset(elbow, cornerNormal, -half));
     ctx.lineTo(...offset(start, firstNormal, -half));
     ctx.closePath();
+    if (outline) {
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 4;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
     ctx.fill();
   }
 
@@ -511,24 +535,69 @@
       arrow(ctx, target.uci, flipped, yellow, overlap ? 8 : 23, overlap);
     }
     ctx.globalAlpha = .8;
-    if (prediction?.move) arrow(ctx, prediction.move, flipped, '#94bed6', 18);
-    if (prediction?.response) arrow(ctx, prediction.response, flipped, '#c6a0f6', 15);
+    if (prediction?.move) arrow(ctx, prediction.move, flipped, '#5bbcf4', 17, false, '#163b58');
+    if (prediction?.response) {
+      const {color, width, opacity} = responseArrows[prediction.confidence];
+      ctx.globalAlpha = opacity;
+      arrow(ctx, prediction.response, flipped, color, width, false, '#f1dcff');
+    }
     ctx.restore();
     canvas.hidden = !lines.length && !target && !threat && !prediction?.move && !prediction?.response;
+  }
+
+  function renderBar(payload, visible) {
+    const [x, y, width, height] = payload.view.bounds;
+    const share = payload.terminalShare ?? payload.barResult?.share;
+    const barX = x >= 20 ? x - 19 : x + width + 19 <= innerWidth ? x + width + 5 : x + 4;
+    const scoreX = Math.max(2, Math.min(barX - 16, innerWidth - 48));
+    bar.style.left = `${barX}px`;
+    bar.style.top = `${y}px`;
+    bar.style.height = `${height}px`;
+    barScore.style.left = `${scoreX - barX}px`;
+    bar.hidden = !visible || width <= 0 || height <= 0;
+    if (width > 0 && height > 0) barSeenAt = performance.now();
+    bar.dataset.flipped = String(payload.view.flipped);
+    bar.dataset.pending = String(share == null);
+    if (barGame !== payload.barGame) {
+      barGame = payload.barGame;
+      barScore.textContent = '…';
+      barFill.style.transform = 'scaleY(.5)';
+    }
+    if (share != null) {
+      const terminal = payload.terminalShare;
+      const score = terminal == null ? payload.barResult.score
+        : terminal === 100 ? '1–0' : terminal === 0 ? '0–1' : '½–½';
+      barFill.style.transform = `scaleY(${share / 100})`;
+      if (barScore.textContent !== score) barScore.textContent = score;
+      bar.setAttribute('aria-label', terminal == null
+        ? `Evaluation from White’s perspective: ${score}` : `Final position: ${score}`);
+    } else {
+      bar.setAttribute('aria-label', barScore.textContent === '…' ? 'Evaluation pending'
+        : `Calculating. Last evaluation from White’s perspective: ${barScore.textContent}`);
+    }
   }
 
   function render(payload) {
     clearTimeout(timeout);
     if (!takingOver) timeout = setTimeout(remove, 6000);
     if (!payload.view) {
-      if (host) host.hidden = true;
+      if (host) {
+        panel.hidden = true;
+        if (performance.now() - barSeenAt > 350) bar.hidden = true;
+      }
       clearArrows();
       return;
     }
     if (payload.sample !== positionSample) return;
     if (!host) mount();
-    if (payload.takingOver && !takingOver) setTakeover(true);
     host.hidden = false;
+    if (payload.evalOnly) {
+      panel.hidden = true;
+      canvas.hidden = true;
+      renderBar(payload, true);
+      return;
+    }
+    if (payload.takingOver && !takingOver) setTakeover(true);
     panel.hidden = false;
     settings = pendingSettings ?? payload.settings;
     syncControls();
@@ -545,12 +614,16 @@
     const rightSide = x + width + panelWidth + 12 <= innerWidth;
     const leftSide = !rightSide && x >= panelWidth + 14;
     const narrow = !rightSide && !leftSide;
-    expandPanel.hidden = !narrow || settings.hidden || !!payload.compact;
-    setFolded(!expandPanel.hidden && !narrowExpanded);
+    expandPanel.hidden = !narrow || settings.hidden || !!payload.compact || takingOver;
+    setFolded(narrow && (takingOver || (!expandPanel.hidden && !narrowExpanded)));
     const left = rightSide ? x + width + 6 : leftSide ? x - panelWidth - 6
       : Math.max(8, x + width - panelWidth);
     panel.style.left = `${Math.min(left, innerWidth - panelWidth - 8)}px`;
-    const top = Math.max(8, Math.min(narrow ? y + height + 6 : y, innerHeight - 140));
+    const below = y + height + 6;
+    const above = y - panel.offsetHeight - 6;
+    const top = narrow && below + panel.offsetHeight <= innerHeight - 8 ? Math.max(8, below)
+      : narrow && above >= 8 ? above
+      : Math.max(8, Math.min(narrow ? below : y, innerHeight - 140));
     panel.style.top = `${top}px`;
     panel.style.maxHeight = `${innerHeight - top - 8}px`;
     panel.dataset.compact = String(!!payload.compact);
@@ -618,32 +691,19 @@
     if (result && payload.opponentTurn) {
       const prediction = result.prediction;
       result = {...result, lines: [], target: null, threat: null, prediction: prediction && {
+        confidence: prediction.confidence,
         move: settings.showThreats === false ? null : prediction.move,
         response: settings.showMoves === false ? null : prediction.response,
       }};
-      message = '';
+      const {move, response, confidence} = result.prediction ?? {};
+      message = move || response ? `Opponent prediction: ${confidence} confidence` : '';
     } else if (result && settings.showMoves === false) {
       result = {...result, lines: [], target: null};
       message = result.threat?.label ?? '';
     }
     notice.hidden = !message;
     if (notice.textContent !== message) notice.textContent = message;
-    const share = result?.whiteShare ?? (current ? payload.terminalShare : null);
-    const barX = x >= 20 ? x - 17 : x + width + 17 <= innerWidth ? x + width + 5 : x + 4;
-    bar.style.left = `${barX}px`;
-    bar.style.top = `${y}px`;
-    bar.style.height = `${height}px`;
-    bar.hidden = settings.hidden || settings.showEval === false || width <= 0 || height <= 0;
-    bar.dataset.flipped = String(payload.view.flipped);
-    bar.dataset.pending = String(share == null);
-    if (share != null) {
-      barFill.style.transform = `scaleY(${share / 100})`;
-      bar.setAttribute('aria-label', result?.lines[0]
-        ? `Evaluation from White’s perspective: ${result.score ?? result.lines[0].score}` : 'Final position evaluation');
-    } else {
-      bar.setAttribute('aria-label', 'Evaluation pending');
-      if (current && payload.status === 'Waiting for a verified position') barFill.style.transform = 'scaleY(.5)';
-    }
+    renderBar(payload, !settings.hidden && settings.showEval !== false);
     const key = JSON.stringify([result, payload.canPlay, payload.view.flipped, width, height, devicePixelRatio]);
     if (drawingKey !== key) {
       drawingKey = key;
@@ -667,6 +727,7 @@
   function setTakeover(active, label) {
     takingOver = active;
     if (active) clearTimeout(timeout);
+    if (!host) return;
     takeover.dataset.active = String(active);
     takeover.textContent = active ? 'Stop' : 'Take Over';
     takeoverStatus.textContent = label || (active ? 'Stockfish playing' : '');
@@ -717,7 +778,6 @@
       clearArrows();
       lastKey = null;
       ranks = [];
-      if (barFill) barFill.style.transform = 'scaleY(.5)';
     },
     setTakeover,
     takeoverStopped() {

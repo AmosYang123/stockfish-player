@@ -12,9 +12,16 @@ def main():
         "extract": ("extract_games", []),
         "browser": ("browser_play", []),
         "overlay": ("browser_overlay", []),
+        "eval": ("browser_overlay", ["--eval-only"]),
         "perfect": ("browser_play", ["--perfect"]),
         "local": ("play", ["perfect"]),
     }
+    if command == "brilliant":
+        if "--local" in args:
+            routes["brilliant"] = ("play", ["brilliant"])
+            args.remove("--local")
+        else:
+            routes["brilliant"] = ("browser_play", ["brilliant"])
     if command in routes:
         module, prefix = routes[command]
         args = prefix + args[1:]
